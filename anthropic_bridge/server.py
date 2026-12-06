@@ -14,10 +14,10 @@ from .logging import (
     setup_access_logging,
 )
 from .protocol import collect_anthropic_response, estimate_anthropic_input_tokens
-from .providers import CopilotProvider, OpenAIProvider, OpenRouterProvider
+from .providers import CopilotProvider, OpenAIProvider, OpenRouterProvider, SubQProvider
 from .providers.openai.auth import auth_file_exists
 
-ProviderType = Literal["openrouter", "copilot", "openai"]
+ProviderType = Literal["openrouter", "copilot", "openai", "subq"]
 
 
 def _extract_session_id(request: Request, body: dict[str, Any]) -> str | None:
@@ -62,6 +62,7 @@ def _extract_session_id(request: Request, body: dict[str, Any]) -> str | None:
 class ProxyConfig:
     openrouter_api_key: str | None = None
     copilot_token: str | None = None
+    subq_api_key: str | None = None
 
 
 class AnthropicBridge:
@@ -71,6 +72,7 @@ class AnthropicBridge:
         self._openrouter_clients: dict[str, OpenRouterProvider] = {}
         self._openai_clients: dict[str, OpenAIProvider] = {}
         self._copilot_clients: dict[str, CopilotProvider] = {}
+        self._subq_clients: dict[str, SubQProvider] = {}
         self._setup_routes()
         self._setup_cors()
         setup_access_logging()
@@ -315,7 +317,7 @@ class AnthropicBridge:
 
     def _get_provider(
         self, model: str
-    ) -> CopilotProvider | OpenAIProvider | OpenRouterProvider | None:
+    ) -> CopilotProvider | OpenAIProvider | OpenRouterProvider | SubQProvider | None:
         requested_provider = self._get_requested_provider(model)
 
         if requested_provider:
@@ -335,13 +337,14 @@ class AnthropicBridge:
         if requested_provider is None:
             return (
                 "No provider configured. Set OPENROUTER_API_KEY, "
-                "GITHUB_COPILOT_TOKEN, or configure OpenAI auth."
+                "GITHUB_COPILOT_TOKEN, SUBQ_API_KEY, or configure OpenAI auth."
             )
 
         messages = {
             "openai": "OpenAI auth not configured. Run 'codex login' to use openai/* models.",
             "copilot": "GitHub Copilot token not configured. Set GITHUB_COPILOT_TOKEN to use copilot/* models.",
             "openrouter": "OpenRouter API key not configured. Set OPENROUTER_API_KEY to use openrouter/* models.",
+            "subq": "SubQ API key not configured. Set SUBQ_API_KEY to use subq/* models.",
         }
         return messages[requested_provider]
 
@@ -352,6 +355,8 @@ class AnthropicBridge:
             return "copilot"
         if model.startswith("openrouter/"):
             return "openrouter"
+        if model.startswith("subq/") or model.startswith("subq-"):
+            return "subq"
         return None
 
     def _model_for_provider(self, model: str, provider_type: ProviderType) -> str:
@@ -360,11 +365,13 @@ class AnthropicBridge:
             return f"openrouter/{model_name}"
         if provider_type == "copilot":
             return f"copilot/{model_name}"
+        if provider_type == "subq":
+            return f"subq/{model_name}"
         return f"openai/{model_name}"
 
     def _make_provider(
         self, model: str, provider_type: ProviderType
-    ) -> CopilotProvider | OpenAIProvider | OpenRouterProvider | None:
+    ) -> CopilotProvider | OpenAIProvider | OpenRouterProvider | SubQProvider | None:
         if provider_type == "openrouter" and self.config.openrouter_api_key:
             if model not in self._openrouter_clients:
                 self._openrouter_clients[model] = OpenRouterProvider(
@@ -379,6 +386,13 @@ class AnthropicBridge:
                 )
             return self._copilot_clients[model]
 
+        if provider_type == "subq" and self.config.subq_api_key:
+            if model not in self._subq_clients:
+                self._subq_clients[model] = SubQProvider(
+                    model, self.config.subq_api_key
+                )
+            return self._subq_clients[model]
+
         if provider_type == "openai" and auth_file_exists():
             if model not in self._openai_clients:
                 self._openai_clients[model] = OpenAIProvider(model)
@@ -390,9 +404,11 @@ class AnthropicBridge:
 def create_app(
     openrouter_api_key: str | None = None,
     copilot_token: str | None = None,
+    subq_api_key: str | None = None,
 ) -> FastAPI:
     config = ProxyConfig(
         openrouter_api_key=openrouter_api_key,
         copilot_token=copilot_token,
+        subq_api_key=subq_api_key,
     )
     return AnthropicBridge(config).app

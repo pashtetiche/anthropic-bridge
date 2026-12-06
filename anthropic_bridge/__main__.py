@@ -15,6 +15,7 @@ def main() -> None:
 
     api_key = os.environ.get("OPENROUTER_API_KEY", "")
     copilot_token = os.environ.get("GITHUB_COPILOT_TOKEN", "")
+    subq_api_key = os.environ.get("SUBQ_API_KEY", "")
 
     debug_log_path = setup_debug_log_file()
     log_config = setup_access_logging()
@@ -22,6 +23,7 @@ def main() -> None:
     app = create_app(
         openrouter_api_key=api_key or None,
         copilot_token=copilot_token or None,
+        subq_api_key=subq_api_key or None,
     )
 
     print(f"Starting Anthropic Bridge on {args.host}:{args.port}")
@@ -36,6 +38,10 @@ def main() -> None:
         print("  OpenRouter: openrouter/* models")
     else:
         print("  OpenRouter: disabled (set OPENROUTER_API_KEY)")
+    if subq_api_key:
+        print("  SubQ: subq/* (and subq-*) models")
+    else:
+        print("  SubQ: disabled (set SUBQ_API_KEY)")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", log_config=log_config)
 
 
