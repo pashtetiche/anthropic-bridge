@@ -377,3 +377,23 @@ def test_in_conversation_system_preserves_non_text_blocks_when_cache_control_mov
     assert "Hook text" in flat
     assert "mcp__docs__update" in flat
     assert "cache_control" not in flat
+
+
+def test_convert_anthropic_messages_sorts_tool_argument_keys():
+    from anthropic_bridge.transform import convert_anthropic_messages_to_openai
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "read",
+                    "input": {"z": 1, "a": 2},
+                }
+            ],
+        }
+    ]
+    converted = convert_anthropic_messages_to_openai(messages)
+    assert converted[0]["tool_calls"][0]["function"]["arguments"] == '{"a": 2, "z": 1}'

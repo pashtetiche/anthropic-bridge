@@ -50,10 +50,33 @@ class OpenRouterProvider:
             "gemini" in self.capability_model.lower()
             or "google/" in self.capability_model.lower()
         )
+        # Gemini 3+ and Gemini 4+ (Hydrogen, Neon, Carbon, Argon, future element models)
+        # use OpenRouter `reasoning.effort` -> Google `thinkingLevel` instead of budgets.
+        self._is_gemini_level_model = self._is_gemini and not any(
+            ver in self.capability_model.lower() for ver in ("gemini-1", "gemini-2")
+        )
+        self._is_gemini_4_plus = self._is_gemini_level_model and (
+            "gemini-3" not in self.capability_model.lower()
+        )
         self._is_anthropic = (
             "anthropic/" in self.target_model.lower()
             or "claude" in self.capability_model.lower()
         )
+
+    @staticmethod
+    def _budget_to_gemini_effort(budget_tokens: int) -> str:
+        if budget_tokens >= 16000:
+            return "high"
+        if budget_tokens >= 8000:
+            return "medium"
+        return "low"
+
+    def _normalize_effort(self, effort: str, effort_map: dict[str, str]) -> str:
+        mapped = effort_map[effort]
+        # Gemini 4+ models reject `minimal` thinking level with HTTP 400.
+        if self._is_gemini_4_plus and mapped == "minimal":
+            return "low"
+        return mapped
 
     def _determine_reasoning(
         self, payload: dict[str, Any]
@@ -78,8 +101,12 @@ class OpenRouterProvider:
 
         if is_mandatory:
             if effort in EFFORT_MAP and effort != "none":
-                return {"effort": EFFORT_MAP[effort]}, False
+                return {"effort": self._normalize_effort(effort, EFFORT_MAP)}, False
             if isinstance(thinking, dict) and thinking.get("budget_tokens"):
+                if self._is_gemini_level_model:
+                    return {
+                        "effort": self._budget_to_gemini_effort(int(thinking["budget_tokens"]))
+                    }, False
                 return {"max_tokens": thinking["budget_tokens"]}, False
             if thinking and isinstance(thinking, dict) and thinking.get("type") != "disabled":
                 return {"effort": "low"}, False
@@ -88,8 +115,12 @@ class OpenRouterProvider:
         if has_format:
             return None, False
         if effort in EFFORT_MAP:
-            return {"effort": EFFORT_MAP[effort]}, False
+            return {"effort": self._normalize_effort(effort, EFFORT_MAP)}, False
         if isinstance(thinking, dict) and thinking.get("budget_tokens"):
+            if self._is_gemini_level_model:
+                return {
+                    "effort": self._budget_to_gemini_effort(int(thinking["budget_tokens"]))
+                }, False
             return {"max_tokens": thinking["budget_tokens"]}, False
         if thinking and isinstance(thinking, dict) and thinking.get("type") != "disabled":
             return {"enabled": True}, False
@@ -218,7 +249,9 @@ class OpenRouterProvider:
             payload.get("messages", []), payload.get("system")
         )
 
-        self._inject_cached_reasoning(messages)
+        raw_sid = payload.get("session_id")
+        session_id = str(raw_sid)[:256] if raw_sid else None
+        self._inject_cached_reasoning(messages, session_id=session_id)
 
         if (
             "grok" in self.capability_model.lower()
@@ -239,46 +272,93 @@ class OpenRouterProvider:
 
         return messages
 
+    @staticmethod
+    def _text_cache_key(session_id: str, text: str) -> str:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+        return f"text:{session_id}:{digest}"
+
+    @staticmethod
+    def _extract_assistant_visible_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                str(b.get("text", ""))
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+            ]
+            return " ".join(parts)
+        return ""
+
+    @staticmethod
+    def _extract_reasoning_text(details: list[dict[str, Any]]) -> str:
+        texts = [
+            str(c.get("text") or c.get("summary") or "")
+            for c in details
+            if isinstance(c, dict) and (c.get("text") or c.get("summary"))
+        ]
+        return "\n".join(texts)
+
     def _inject_cached_reasoning(
         self,
         openai_messages: list[dict[str, Any]],
+        session_id: str | None = None,
     ) -> None:
         cache = get_reasoning_cache()
         injected_hits: list[dict[str, Any]] = []
         for idx, msg in enumerate(openai_messages):
-            if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+            if msg.get("role") != "assistant":
                 continue
 
-            for tc in msg.get("tool_calls", []):
-                tool_id = tc.get("id", "")
-                cached = cache.get(tool_id)
+            if msg.get("tool_calls"):
+                for tc in msg.get("tool_calls", []):
+                    tool_id = tc.get("id", "")
+                    cached = cache.get(tool_id)
+                    if not cached:
+                        continue
+                    normalized_cached = self._merge_reasoning_details(cached)
+                    before_count = len(msg.get("reasoning_details") or [])
+                    if not msg.get("reasoning_details"):
+                        msg["reasoning_details"] = []
+                    self._append_unique_reasoning_details(
+                        msg["reasoning_details"], normalized_cached
+                    )
+                    if not msg.get("reasoning"):
+                        reasoning_text = self._extract_reasoning_text(normalized_cached)
+                        if reasoning_text:
+                            msg["reasoning"] = reasoning_text
+                            msg["reasoning_content"] = reasoning_text
+                    after_count = len(msg["reasoning_details"])
+                    if after_count > before_count:
+                        injected_hits.append({
+                            "msg_idx": idx,
+                            "tool_id": tool_id,
+                            "before_details": before_count,
+                            "after_details": after_count,
+                            "types": [c.get("type") for c in normalized_cached if isinstance(c, dict)],
+                        })
+            elif session_id and not msg.get("reasoning_details"):
+                visible_text = self._extract_assistant_visible_text(msg.get("content"))
+                if not visible_text:
+                    continue
+                cache_key = self._text_cache_key(session_id, visible_text)
+                cached = cache.get(cache_key)
                 if not cached:
                     continue
                 normalized_cached = self._merge_reasoning_details(cached)
-                before_count = len(msg.get("reasoning_details") or [])
-                if not msg.get("reasoning_details"):
-                    msg["reasoning_details"] = []
-                self._append_unique_reasoning_details(
-                    msg["reasoning_details"], normalized_cached
-                )
+                msg["reasoning_details"] = normalized_cached
                 if not msg.get("reasoning"):
-                    texts = [
-                        c.get("text", "")
-                        for c in normalized_cached
-                        if isinstance(c, dict) and c.get("text")
-                    ]
-                    if texts:
-                        msg["reasoning"] = "\n".join(texts)
-                        msg["reasoning_content"] = msg["reasoning"]
-                after_count = len(msg["reasoning_details"])
-                if after_count > before_count:
-                    injected_hits.append({
-                        "msg_idx": idx,
-                        "tool_id": tool_id,
-                        "before_details": before_count,
-                        "after_details": after_count,
-                        "types": [c.get("type") for c in normalized_cached if isinstance(c, dict)],
-                    })
+                    reasoning_text = self._extract_reasoning_text(normalized_cached)
+                    if reasoning_text:
+                        msg["reasoning"] = reasoning_text
+                        msg["reasoning_content"] = reasoning_text
+                injected_hits.append({
+                    "msg_idx": idx,
+                    "text_key": cache_key,
+                    "before_details": 0,
+                    "after_details": len(normalized_cached),
+                    "types": [c.get("type") for c in normalized_cached if isinstance(c, dict)],
+                })
         if is_debug_enabled() and injected_hits:
             print(
                 f"{log_timestamp()} >>> [PROBE ReasoningCache -> OpenRouter] Injected cached reasoning: {injected_hits}",
@@ -297,14 +377,19 @@ class OpenRouterProvider:
         for d in details:
             if not isinstance(d, dict):
                 continue
+            d_type = d.get("type")
             if (
                 merged
-                and merged[-1].get("type") == "reasoning.text"
-                and d.get("type") == "reasoning.text"
+                and merged[-1].get("type") == d_type
+                and d_type in ("reasoning.text", "reasoning.summary")
                 and not d.get("signature")
                 and not merged[-1].get("signature")
+                and merged[-1].get("index") == d.get("index")
+                and merged[-1].get("format") == d.get("format")
+                and merged[-1].get("id") == d.get("id")
             ):
-                merged[-1]["text"] = merged[-1].get("text", "") + d.get("text", "")
+                field = "text" if d_type == "reasoning.text" else "summary"
+                merged[-1][field] = merged[-1].get(field, "") + d.get(field, "")
             else:
                 merged.append(dict(d))
         return merged
@@ -341,6 +426,7 @@ class OpenRouterProvider:
         total_reasoning_chars = 0
         sample_reasoning_chunks: list[str] = []
         cached_tool_ids: list[str] = []
+        accumulated_text_chunks: list[str] = []
         had_error = False
 
         t0 = time.monotonic()
@@ -572,6 +658,7 @@ class OpenRouterProvider:
                                 clean_text = result.cleaned_text
 
                                 if clean_text:
+                                    accumulated_text_chunks.append(clean_text)
                                     for _e in emitter.text_delta(clean_text):
                                         yield _e
 
@@ -649,6 +736,7 @@ class OpenRouterProvider:
                         total_reasoning_chars = 0
                         sample_reasoning_chunks.clear()
                         cached_tool_ids.clear()
+                        accumulated_text_chunks.clear()
                         usage = None
                         await asyncio.sleep(backoff)
                         continue
@@ -691,7 +779,7 @@ class OpenRouterProvider:
                     yield _e
                 return
 
-        # Cache reasoning details for tools closed at stream end
+        # Cache reasoning details for tools closed at stream end and text-only assistant turns
         if current_reasoning_details:
             merged_for_cache = self._merge_reasoning_details(current_reasoning_details)
             for key in emitter.tool_keys:
@@ -699,6 +787,12 @@ class OpenRouterProvider:
                 if t and not t["closed"]:
                     get_reasoning_cache().set(t["id"], merged_for_cache)
                     cached_tool_ids.append(t["id"])
+            if not emitter.has_tools and accumulated_text_chunks and payload.get("session_id"):
+                text_key = self._text_cache_key(
+                    str(payload["session_id"]), "".join(accumulated_text_chunks)
+                )
+                get_reasoning_cache().set(text_key, merged_for_cache)
+                cached_tool_ids.append(text_key)
 
         # Emit trailing encrypted reasoning if thinking was already closed or never started
         if not emitter.thinking_started and current_reasoning_details:
@@ -821,15 +915,16 @@ class OpenRouterProvider:
     def _append_stream_reasoning_details(
         target: list[dict[str, Any]], details: list[Any]
     ) -> None:
+        streamable_types = ("reasoning.text", "reasoning.summary")
         seen = {
             json.dumps(item, sort_keys=True)
             for item in target
-            if not (item.get("type") == "reasoning.text" and not item.get("signature"))
+            if not (item.get("type") in streamable_types and not item.get("signature"))
         }
         for item in details:
             if not isinstance(item, dict):
                 continue
-            if item.get("type") == "reasoning.text" and not item.get("signature"):
+            if item.get("type") in streamable_types and not item.get("signature"):
                 target.append(item)
                 continue
             encoded = json.dumps(item, sort_keys=True)

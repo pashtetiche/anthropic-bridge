@@ -49,6 +49,21 @@ ANTHROPIC_BRIDGE_LIVE_TESTS=1 OPENROUTER_API_KEY=your_key pytest tests/test_inte
 - **Reasoning Preservation (Preserved Thinking)**: Chain of Thought traces are preserved across agent tool steps and user turns. Outgoing reasoning is encoded into the Anthropic `thinking` block's `signature` (`or_rd:...`) and reconstructed on subsequent steps. `ReasoningCache` (`cache.py`) acts as a fallback keyed by `tool_call_id`.
 - **Debugging & Probe Logs**: Setting `ANTHROPIC_BRIDGE_DEBUG=1` enables granular `[PROBE ...]` logs showing thinking blocks, `cache_control` breakpoints, and reasoning details traveling between Client, Bridge, and OpenRouter. Each bridge startup in debug mode also tees all stdout/stderr/uvicorn logs to a fresh per-session file `/tmp/anthropic-bridge-debug-<YYYYmmdd-HHMMSS>-pid<pid>.log` and updates `/tmp/anthropic-bridge-debug-latest.log` (override directory via `ANTHROPIC_BRIDGE_DEBUG_DIR`). All server and provider logs are timestamped at the beginning of each line (`YYYY-MM-DD HH:MM:SS`).
 
+## Gemini 4+ Caching & Reasoning Rules (Reference)
+
+Priority target for Google models is Gemini 4+ (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, and future element models) via OpenRouter:
+
+- **Implicit Caching Only (95% discount)**: Gemini 4+ supports implicit caching only (no explicit `cachedContents`, no write/storage fees natively). Minimum input floor is **4,096 tokens**; shorter prompts always report `0%` cached.
+- **Retention & ZDR**: Best-effort TTL up to 24h in RAM and up to 12h in encrypted durable SSD storage (same 95% discount). ZDR disables durable SSD caching (RAM-only). Keep-alive requests do not guarantee retention.
+- **Trailing 2,050-Token Window**: Every Gemini 4 request recomputes at least the trailing **2,050 tokens** at standard input rates. If a follow-up turn adds `< 2,050` tokens (thoughts + output + tool call/result + new user message), cache lookup snaps back by 2,050 tokens into the prior turn. Partial hit rates on short chat follow-ups are expected, not a prefix regression.
+- **Fixed Prompt-Prefix Order (first token diff breaks everything below)**:
+  1. `thinking_level` (serialized **first** — changing `reasoning.effort` mid-session invalidates **100%** of the cache), structured output JSON mode toggle, built-in server tools (`google_search`, `code_execution`, `url_context`).
+  2. `tools` (**serialized BEFORE `system_instruction`**): built-in tools -> deferred tools (sorted by `name`) -> custom functions (in array order) -> MCP tools. Adding, removing, or reordering any non-deferred tool busts both `system_instruction` and all conversation history.
+  3. `system_instruction` (single immutable field; keep completely static — no timestamps, UUIDs, or session IDs).
+  4. Conversation history (oldest first, including thoughts/signatures/tool calls/results) -> injected `response_format` JSON schema -> grounding context -> latest user message (put volatile metadata here).
+- **Reasoning Mapping on OpenRouter**: Use `reasoning.effort` (`low`, `medium`, `high`, `xhigh` where supported; never `minimal` on Gemini 4+, never `reasoning.max_tokens`, never top-level `thinking_level`). Keep `reasoning.effort` constant within a session to preserve Step 1 cache hits.
+- **OpenRouter Sticky Routing & Signatures**: Always forward `session_id` / `x-session-id` so OpenRouter pins a session to one upstream (`Google` Vertex AI vs `Google AI Studio`; caches are project-isolated), and always round-trip `reasoning_details` (`or_rd:...`) byte-for-byte on assistant turns.
+
 ## Autonomous Debugging via Claude Code
 
 Agents can reproduce and verify Claude Code client behavior, caching, subagents, and auto-mode verifiers without manual user clicks:

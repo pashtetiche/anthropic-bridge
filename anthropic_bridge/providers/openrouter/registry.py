@@ -43,13 +43,11 @@ class ProviderRegistry:
 
         if self._is_gemini:
             if thinking:
-                budget = thinking.get("budget_tokens", 0)
-                if (
-                    "gemini-3" in self.model_id.lower()
-                    or "gemini-4" in self.model_id.lower()
-                ):
-                    request["thinking_level"] = "high" if budget >= 16000 else "low"
-                else:
+                lower = self.model_id.lower()
+                # Only legacy Gemini 1.x/2.x use thinking_budget; Gemini 3+/4+ map via
+                # OpenRouter's `reasoning.effort` in OpenRouterProvider._determine_reasoning.
+                if "gemini-1" in lower or "gemini-2" in lower:
+                    budget = thinking.get("budget_tokens", 0)
                     request["thinking_budget"] = min(budget, 24000)
                 request.pop("thinking", None)
             return

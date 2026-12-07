@@ -424,6 +424,81 @@ async def test_openrouter_reasoning_mapping(
     assert captured_body.get("reasoning") == expected_reasoning
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "anthropic_payload", "expected_reasoning"),
+    [
+        (
+            "openrouter/@preset/gemini-4-neon",
+            {"thinking": {"type": "enabled", "budget_tokens": 24000}},
+            {"effort": "high"},
+        ),
+        (
+            "openrouter/@preset/gemini-4-neon",
+            {"thinking": {"type": "enabled", "budget_tokens": 10000}},
+            {"effort": "medium"},
+        ),
+        (
+            "openrouter/@preset/gemini-4-hydrogen",
+            {"thinking": {"type": "enabled", "budget_tokens": 4000}},
+            {"effort": "low"},
+        ),
+        (
+            "openrouter/@preset/gemini-4-neon",
+            {"output_config": {"effort": "minimal"}},
+            {"effort": "low"},
+        ),
+        (
+            "openrouter/@preset/gemini-4-neon",
+            {"output_config": {"effort": "xhigh"}},
+            {"effort": "xhigh"},
+        ),
+        (
+            "openrouter/@preset/gemini-4-argon",
+            {"thinking": {"type": "enabled", "budget_tokens": 20000}},
+            {"effort": "high"},
+        ),
+        (
+            "openrouter/@preset/gemini-4-argon",
+            {},
+            {"effort": "low"},
+        ),
+        (
+            "openrouter/google/gemini-3.8-flash",
+            {"output_config": {"effort": "minimal"}},
+            {"effort": "minimal"},
+        ),
+    ],
+)
+async def test_openrouter_gemini4_reasoning_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    anthropic_payload: dict[str, Any],
+    expected_reasoning: dict[str, Any],
+) -> None:
+    captured_body: dict[str, Any] = {}
+
+    async def fake_stream(body: dict[str, Any]) -> AsyncIterator[str]:
+        nonlocal captured_body
+        captured_body = body
+        yield 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+
+    provider = OpenRouterProvider(model, "token")
+    monkeypatch.setattr(provider, "_stream_openrouter", fake_stream)
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 100,
+        **anthropic_payload,
+    }
+    await collect_events(provider.handle(payload))
+
+    assert captured_body.get("reasoning") == expected_reasoning
+    assert "thinking_level" not in captured_body
+    assert "thinking" not in captured_body
+
+
 def test_classify_upstream_error_and_is_transient() -> None:
     assert is_transient_error(429, "Rate limit exceeded")
     assert is_transient_error(503, "Service unavailable")
@@ -812,3 +887,82 @@ async def test_openrouter_preserves_repeated_reasoning_text_chunks_and_details_f
     assert sig_deltas[0].startswith("or_rd:")
     decoded = json.loads(base64.b64decode(sig_deltas[0][6:]).decode("utf-8"))
     assert decoded == [{"type": "reasoning.text", "text": "step\nstep\n", "index": 0}]
+
+
+@pytest.mark.asyncio
+async def test_openrouter_merges_repeated_gemini_reasoning_summary_and_caches_text_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import json
+
+    stored: dict[str, list[dict[str, Any]]] = {}
+
+    class FakeCache:
+        def get(self, key: str) -> list[dict[str, Any]] | None:
+            return stored.get(key)
+
+        def set(self, key: str, value: list[dict[str, Any]]) -> None:
+            stored[key] = value
+
+    monkeypatch.setattr(
+        "anthropic_bridge.providers.openrouter.client.get_reasoning_cache",
+        lambda: FakeCache(),
+    )
+
+    chunks = [
+        'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"check\\n","format":"google-gemini-v1","index":0}]}}]}\n\n',
+        'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"check\\n","format":"google-gemini-v1","index":0}]}}]}\n\n',
+        'data: {"choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"SIG_G4","format":"google-gemini-v1","index":0}]}}]}\n\n',
+        'data: {"choices":[{"index":0,"delta":{"content":"Final Gemini answer"},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+    ]
+    monkeypatch.setattr(
+        "anthropic_bridge.providers.openrouter.client.httpx.AsyncClient",
+        fake_client_factory(chunks),
+    )
+
+    provider = OpenRouterProvider("openrouter/@preset/gemini-4-neon", "token")
+    events = await collect_events(
+        provider.handle(
+            {
+                "model": "openrouter/@preset/gemini-4-neon",
+                "session_id": "sess-g4-1",
+                "messages": [{"role": "user", "content": "Hi"}],
+            }
+        )
+    )
+
+    sig_deltas = [
+        data["delta"]["signature"]
+        for event, data in events
+        if event == "content_block_delta"
+        and data["delta"].get("type") == "signature_delta"
+    ]
+    assert len(sig_deltas) == 1
+    decoded = json.loads(base64.b64decode(sig_deltas[0][6:]).decode("utf-8"))
+    assert decoded == [
+        {
+            "type": "reasoning.summary",
+            "summary": "check\ncheck\n",
+            "format": "google-gemini-v1",
+            "index": 0,
+        },
+        {
+            "type": "reasoning.encrypted",
+            "data": "SIG_G4",
+            "format": "google-gemini-v1",
+            "index": 0,
+        },
+    ]
+
+    # Simulate --resume where client strips thinking blocks from the prior text-only assistant turn
+    followup_msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Final Gemini answer"},
+        {"role": "user", "content": "Follow up"},
+    ]
+    provider._inject_cached_reasoning(followup_msgs, session_id="sess-g4-1")
+    assert followup_msgs[1]["reasoning"] == "check\ncheck\n"
+    assert followup_msgs[1]["reasoning_content"] == "check\ncheck\n"
+    assert followup_msgs[1]["reasoning_details"] == decoded

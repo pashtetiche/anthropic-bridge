@@ -97,9 +97,9 @@ def extract_text_content(content: Any) -> str:
         elif content.get("content"):
             return extract_text_content(content["content"])
         cleaned = {k: v for k, v in content.items() if k != "cache_control"}
-        return json.dumps(cleaned)
+        return json.dumps(cleaned, sort_keys=True)
 
-    return json.dumps(content)
+    return json.dumps(content, sort_keys=True)
 
 
 def sanitize_anthropic_request(req: dict[str, Any]) -> list[str]:
@@ -272,7 +272,7 @@ def convert_anthropic_messages_to_openai(
                             seen_tool_ids.add(tool_id)
                             result_content = block.get("content", "")
                             if not isinstance(result_content, str):
-                                result_content = json.dumps(result_content)
+                                result_content = json.dumps(result_content, sort_keys=True)
                             tool_msg: dict[str, Any] = {
                                 "role": "tool",
                                 "content": result_content,
@@ -352,7 +352,7 @@ def convert_anthropic_messages_to_openai(
                                 "type": "function",
                                 "function": {
                                     "name": block.get("name"),
-                                    "arguments": json.dumps(block.get("input", {})),
+                                    "arguments": json.dumps(block.get("input", {}), sort_keys=True),
                                 },
                             }
                             if "cache_control" in block:

@@ -76,6 +76,9 @@ def test_default_mandatory_reasoning_muse_models() -> None:
     assert is_mandatory_reasoning_model("muse-ember")
     assert is_mandatory_reasoning_model("muse-wonder")
     assert is_mandatory_reasoning_model("meta/muse-spark")
+    assert is_mandatory_reasoning_model("google/gemini-4-argon")
+    assert is_mandatory_reasoning_model("@preset/gemini-4-argon")
+    assert is_mandatory_reasoning_model("openrouter/@preset/gemini-4-argon")
 
 
 def test_is_mandatory_reasoning_error() -> None:

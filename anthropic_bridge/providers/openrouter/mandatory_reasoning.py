@@ -15,6 +15,8 @@ PRIMARY_ENV_VAR = "OPENROUTER_MANDATORY_REASONING_MODELS"
 DEFAULT_MANDATORY_REASONING_PATTERNS: tuple[str, ...] = (
     "muse-",
     "meta/muse-",
+    "gemini-4-argon",
+    "google/gemini-4-argon",
 )
 
 _in_memory_models: set[str] = set()
