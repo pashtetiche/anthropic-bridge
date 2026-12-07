@@ -62,7 +62,11 @@ Priority target for Google models is Gemini 4+ (`gemini-4-hydrogen`, `gemini-4-n
   3. `system_instruction` (single immutable field; keep completely static — no timestamps, UUIDs, or session IDs).
   4. Conversation history (oldest first, including thoughts/signatures/tool calls/results) -> injected `response_format` JSON schema -> grounding context -> latest user message (put volatile metadata here).
 - **Reasoning Mapping on OpenRouter**: Use `reasoning.effort` (`low`, `medium`, `high`, `xhigh` where supported; never `minimal` on Gemini 4+, never `reasoning.max_tokens`, never top-level `thinking_level`). Keep `reasoning.effort` constant within a session to preserve Step 1 cache hits.
-- **OpenRouter Sticky Routing & Signatures**: Always forward `session_id` / `x-session-id` so OpenRouter pins a session to one upstream (`Google` Vertex AI vs `Google AI Studio`; caches are project-isolated), and always round-trip `reasoning_details` (`or_rd:...`) byte-for-byte on assistant turns.
+- **OpenRouter Sticky Routing & Signatures**: Always forward `session_id` / `x-session-id` so OpenRouter pins a session to one upstream (`Google` Vertex AI vs `Google AI Studio`; caches are project-isolated), and always round-trip `reasoning_details` (`or_rd:...`) byte-for-byte on assistant turns (including `reasoning.summary` merging and `ReasoningCache` fallback for both tool turns and text-only turns on `--resume`).
+- **OpenRouter `cache_control` & `ToolSearch` (`defer_loading`) Behavior (Live-Verified)**:
+  - On Gemini 4 via OpenRouter, `cache_control: {"type": "ephemeral"}` incurs `0` `cache_write_tokens` and uses the same 95% implicit cache as requests without `cache_control`.
+  - Any modification to `tools[]` (inserted in the middle by Claude Code's `ToolSearch`, appended at the end, or revealed by toggling `function.defer_loading`) drops Gemini 4 cache to `0%` on that turn because `tools[]` serializes before `system_instruction`.
+  - Do **not** forward `defer_loading: true` blindly in `convert_anthropic_tools_to_openai` for Chat Completions: OpenRouter withholds `function.defer_loading: true` tools from Gemini 4, while Claude Code keeps `defer_loading: true` on revealed tools and uses `tool_reference` in `tool_result` (which Chat Completions cannot resolve). Use `ENABLE_TOOL_SEARCH=false` when maximum Step-1 cache stability on Gemini 4 outweighs initial tool-schema size.
 
 ## Autonomous Debugging via Claude Code
 

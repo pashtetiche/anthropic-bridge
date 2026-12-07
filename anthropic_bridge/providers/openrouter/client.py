@@ -838,6 +838,12 @@ class OpenRouterProvider:
         completion_t = usage_summary.get("completion_tokens", 0) or 0
         reasoning_t = completion_details.get("reasoning_tokens", 0) or 0
         cost = usage_summary.get("cost")
+        cost_details = usage_summary.get("cost_details") or {}
+        upstream_cost = (
+            cost_details.get("upstream_inference_cost")
+            if isinstance(cost_details, dict)
+            else None
+        )
 
         reasoning_cfg = payload.get("reasoning") or {}
         if reasoning_cfg.get("effort"):
@@ -893,7 +899,10 @@ class OpenRouterProvider:
             f"total {time.monotonic() - t0:.1f}s",
         ]
         if cost is not None:
-            log_parts.append(f"${cost:.5f}")
+            if not cost and upstream_cost:
+                log_parts.append(f"byok ${upstream_cost:.5f}")
+            else:
+                log_parts.append(f"${cost:.5f}")
 
         print(
             f"{log_timestamp()} [{self.target_model}] -> {actual_model or '?'} @ "
