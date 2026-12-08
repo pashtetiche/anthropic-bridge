@@ -966,3 +966,219 @@ async def test_openrouter_merges_repeated_gemini_reasoning_summary_and_caches_te
     assert followup_msgs[1]["reasoning"] == "check\ncheck\n"
     assert followup_msgs[1]["reasoning_content"] == "check\ncheck\n"
     assert followup_msgs[1]["reasoning_details"] == decoded
+
+
+@pytest.mark.asyncio
+async def test_openrouter_choice_level_error_reports_upstream_error_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = 0
+
+    class FakeResponse:
+        def __init__(self, status_code: int, chunks: list[str]):
+            self.status_code = status_code
+            self._chunks = chunks
+
+        async def aread(self) -> bytes:
+            return b""
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            for chunk in self._chunks:
+                yield chunk
+
+        async def __aenter__(self) -> "FakeResponse":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+    class FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any):
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+            nonlocal attempts
+            attempts += 1
+            return FakeResponse(
+                200,
+                [
+                    'data: {"model":"google/gemini-4-hydrogen","choices":[{"index":0,"delta":{"reasoning":"Thinking..."}}]}\n\n',
+                    'data: {"model":"google/gemini-4-hydrogen","choices":[{"index":0,"delta":{},"finish_reason":"error","native_finish_reason":"MALFORMED_FUNCTION_CALL","error":{"message":"Upstream malformed function call","code":502}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ],
+            )
+
+    monkeypatch.setattr(
+        "anthropic_bridge.providers.openrouter.client.httpx.AsyncClient",
+        FakeClient,
+    )
+
+    provider = OpenRouterProvider("openrouter/@preset/gemini-4-hydrogen", "token")
+    events = await collect_events(
+        provider.handle(
+            {
+                "model": "openrouter/@preset/gemini-4-hydrogen",
+                "messages": [{"role": "user", "content": "Hi"}],
+            }
+        )
+    )
+
+    assert attempts == 1
+    error_events = [data for event, data in events if event == "error"]
+    assert len(error_events) == 1
+    assert error_events[0]["error"]["message"] == "Upstream malformed function call"
+
+
+@pytest.mark.asyncio
+async def test_openrouter_truncated_reasoning_stream_includes_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = 0
+
+    class FakeResponse:
+        def __init__(self, status_code: int, chunks: list[str]):
+            self.status_code = status_code
+            self._chunks = chunks
+
+        async def aread(self) -> bytes:
+            return b""
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            for chunk in self._chunks:
+                yield chunk
+
+        async def __aenter__(self) -> "FakeResponse":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+    class FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any):
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+            nonlocal attempts
+            attempts += 1
+            return FakeResponse(
+                200,
+                [
+                    'data: {"model":"google/gemini-4-hydrogen","choices":[{"index":0,"delta":{"reasoning":"Still thinking..."}}]}\n\n',
+                ],
+            )
+
+    async def noop_sleep(_: float) -> None:
+        pass
+
+    monkeypatch.setattr(
+        "anthropic_bridge.providers.openrouter.client.httpx.AsyncClient",
+        FakeClient,
+    )
+    monkeypatch.setattr(
+        "anthropic_bridge.providers.openrouter.client.asyncio.sleep",
+        noop_sleep,
+    )
+
+    provider = OpenRouterProvider("openrouter/@preset/gemini-4-hydrogen", "token")
+    events = await collect_events(
+        provider.handle(
+            {
+                "model": "openrouter/@preset/gemini-4-hydrogen",
+                "messages": [{"role": "user", "content": "Hi"}],
+            }
+        )
+    )
+
+    assert attempts == 2
+    error_events = [data for event, data in events if event == "error"]
+    assert len(error_events) == 1
+    msg = error_events[0]["error"]["message"]
+    assert "reasoning tokens only" in msg
+    assert "stream truncated before [DONE]" in msg
+
+
+@pytest.mark.asyncio
+async def test_openrouter_resets_had_content_between_empty_stream_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = 0
+
+    class FakeResponse:
+        def __init__(self, status_code: int, chunks: list[str]):
+            self.status_code = status_code
+            self._chunks = chunks
+
+        async def aread(self) -> bytes:
+            return b""
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            for chunk in self._chunks:
+                yield chunk
+
+        async def __aenter__(self) -> "FakeResponse":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+    class FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any):
+            pass
+
+        async def __aenter__(self) -> "FakeClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            pass
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return FakeResponse(
+                    200,
+                    [
+                        'data: {"choices":[{"index":0,"delta":{"reasoning":"First attempt only"},"finish_reason":"stop"}]}\n\n',
+                        "data: [DONE]\n\n",
+                    ],
+                )
+            return FakeResponse(200, ["data: [DONE]\n\n"])
+
+    async def noop_sleep(_: float) -> None:
+        pass
+
+    monkeypatch.setattr(
+        "anthropic_bridge.providers.openrouter.client.httpx.AsyncClient",
+        FakeClient,
+    )
+    monkeypatch.setattr(
+        "anthropic_bridge.providers.openrouter.client.asyncio.sleep",
+        noop_sleep,
+    )
+
+    provider = OpenRouterProvider("openrouter/@preset/gemini-4-hydrogen", "token")
+    events = await collect_events(
+        provider.handle(
+            {
+                "model": "openrouter/@preset/gemini-4-hydrogen",
+                "messages": [{"role": "user", "content": "Hi"}],
+            }
+        )
+    )
+
+    assert attempts == 2
+    error_events = [data for event, data in events if event == "error"]
+    assert len(error_events) == 1
+    assert "No content received from OpenRouter API" in error_events[0]["error"]["message"]

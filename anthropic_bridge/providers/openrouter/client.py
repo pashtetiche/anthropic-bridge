@@ -409,6 +409,36 @@ class OpenRouterProvider:
         except Exception:
             return ""
 
+    @staticmethod
+    async def _iter_sse_lines(response: httpx.Response) -> AsyncIterator[str]:
+        buffer = ""
+        async for chunk in response.aiter_text():
+            buffer += chunk
+            lines = buffer.split("\n")
+            buffer = lines.pop()
+            for line in lines:
+                yield line
+        if buffer.strip():
+            yield buffer
+
+    @staticmethod
+    def _extract_stream_error(error: Any) -> tuple[str, str]:
+        if isinstance(error, dict):
+            message = str(error.get("message") or "OpenRouter API error")
+            code = error.get("code")
+        else:
+            message = str(error)
+            code = None
+        lower = message.lower()
+        error_type = (
+            "rate_limit_error"
+            if code == 429 or ("rate" in lower and "limit" in lower)
+            else "overloaded_error"
+            if code in (503, 529) and "overload" in lower
+            else "api_error"
+        )
+        return error_type, message
+
     async def _stream_openrouter(
         self, payload: dict[str, Any]
     ) -> AsyncIterator[str]:
@@ -442,10 +472,16 @@ class OpenRouterProvider:
         message_started = False
         total_attempts = 0
         max_total_attempts = 3
+        saw_done = False
+        finish_reason: str | None = None
+        native_finish_reason: str | None = None
 
         while True:
             total_attempts += 1
             attempt_t0 = time.monotonic()
+            saw_done = False
+            finish_reason = None
+            native_finish_reason = None
             try:
                 session_info = (
                     f" [session: {payload['session_id']}]"
@@ -539,174 +575,194 @@ class OpenRouterProvider:
                         for _e in emitter.message_start():
                             yield _e
 
-                    buffer = ""
-                    async for chunk in response.aiter_text():
-                        buffer += chunk
-                        lines = buffer.split("\n")
-                        buffer = lines.pop()
+                    async for raw_line in self._iter_sse_lines(response):
+                        line = raw_line.strip()
+                        if not line or not line.startswith("data: "):
+                            continue
 
-                        for line in lines:
-                            line = line.strip()
-                            if not line or not line.startswith("data: "):
+                        data_str = line[6:]
+                        if data_str == "[DONE]":
+                            saw_done = True
+                            continue
+
+                        try:
+                            data = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+
+                        if not actual_model and data.get("model"):
+                            actual_model = data["model"]
+                            actual_provider = data.get("provider") or "?"
+
+                        if data.get("error"):
+                            if had_error:
                                 continue
+                            had_error = True
+                            error_type, message = self._extract_stream_error(data["error"])
+                            if is_mandatory_reasoning_error(message):
+                                register_mandatory_reasoning_model(self.target_model)
+                            print(
+                                f"{log_timestamp()} [{self.target_model}] [STREAM ERROR] Upstream SSE error ({error_type}): {message}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            yield sse(
+                                "error",
+                                {
+                                    "type": "error",
+                                    "error": {"type": error_type, "message": message},
+                                },
+                            )
+                            continue
 
-                            data_str = line[6:]
-                            if data_str == "[DONE]":
+                        if data.get("usage"):
+                            usage = data["usage"]
+
+                        choice = first_choice(data)
+                        if choice is None:
+                            continue
+
+                        if choice.get("finish_reason"):
+                            finish_reason = str(choice["finish_reason"])
+                        if choice.get("native_finish_reason"):
+                            native_finish_reason = str(choice["native_finish_reason"])
+
+                        choice_error = choice.get("error")
+                        if choice_error or choice.get("finish_reason") == "error":
+                            if had_error:
                                 continue
-
-                            try:
-                                data = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
-
-                            if not actual_model and data.get("model"):
-                                actual_model = data["model"]
-                                actual_provider = data.get("provider") or "?"
-
-                            if data.get("error"):
-                                had_error = True
-                                error = data["error"]
-                                if isinstance(error, dict):
-                                    message = error.get("message", "OpenRouter API error")
-                                    code = error.get("code")
-                                else:
-                                    message = str(error)
-                                    code = None
-                                if is_mandatory_reasoning_error(message):
-                                    register_mandatory_reasoning_model(self.target_model)
-                                error_type = (
-                                    "rate_limit_error"
-                                    if code == 429
-                                    or ("rate" in message.lower() and "limit" in message.lower())
-                                    else "overloaded_error"
-                                    if code in (503, 529) and "overload" in message.lower()
-                                    else "api_error"
-                                )
-                                print(
-                                    f"{log_timestamp()} [{self.target_model}] [STREAM ERROR] Upstream SSE error ({error_type}): {message}",
-                                    file=sys.stderr,
-                                    flush=True,
-                                )
-                                yield sse(
-                                    "error",
-                                    {
-                                        "type": "error",
-                                        "error": {"type": error_type, "message": message},
-                                    },
-                                )
-                                continue
-
-                            if data.get("usage"):
-                                usage = data["usage"]
-
-                            choice = first_choice(data)
-                            if choice is None:
-                                continue
-
-                            delta = choice.get("delta", {})
-                            if not isinstance(delta, dict):
-                                delta = {}
-
-                            if delta.get("reasoning_details"):
-                                self._append_stream_reasoning_details(
-                                    current_reasoning_details, delta["reasoning_details"]
-                                )
-
-                            reasoning = delta.get("reasoning") or ""
-                            if reasoning:
-                                total_reasoning_chars += len(reasoning)
-                                if len(sample_reasoning_chunks) < 8:
-                                    sample_reasoning_chunks.append(reasoning)
-                            content = delta.get("content") or ""
-
-                            if ttft is None and (reasoning or content):
-                                ttft = time.monotonic() - t0
-
-                            if reasoning:
-                                for _e in emitter.thinking_delta(reasoning):
-                                    yield _e
+                            had_error = True
+                            if choice_error:
+                                error_type, message = self._extract_stream_error(choice_error)
                             else:
-                                # summary/text из reasoning_details только если плоского reasoning нет
-                                # (openai дублирует контент в оба поля — избегаем двойного эмита)
-                                for rd in (delta.get("reasoning_details") or []):
-                                    if not isinstance(rd, dict):
-                                        continue
-                                    rd_type = rd.get("type")
-                                    if rd_type == "reasoning.summary":
-                                        rd_chunk = rd.get("summary") or ""
-                                    elif rd_type == "reasoning.text":
-                                        rd_chunk = rd.get("text") or ""
-                                    else:
-                                        rd_chunk = ""
-                                    if rd_chunk:
-                                        total_reasoning_chars += len(rd_chunk)
-                                        if len(sample_reasoning_chunks) < 8:
-                                            sample_reasoning_chunks.append(rd_chunk)
-                                        if ttft is None:
-                                            ttft = time.monotonic() - t0
-                                        for _e in emitter.thinking_delta(rd_chunk):
-                                            yield _e
+                                native_hint = (
+                                    f" (native_finish={native_finish_reason})"
+                                    if native_finish_reason
+                                    else ""
+                                )
+                                error_type = "api_error"
+                                message = f"Upstream stream terminated with finish_reason='error'{native_hint}."
+                            if is_mandatory_reasoning_error(message):
+                                register_mandatory_reasoning_model(self.target_model)
+                            print(
+                                f"{log_timestamp()} [{self.target_model}] [STREAM ERROR] Upstream SSE choice error "
+                                f"({error_type}, finish={finish_reason}, native={native_finish_reason or '—'}): {message}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            yield sse(
+                                "error",
+                                {
+                                    "type": "error",
+                                    "error": {"type": error_type, "message": message},
+                                },
+                            )
+                            continue
 
-                            if content:
-                                if emitter.thinking_started:
-                                    sig = self._pack_reasoning_signature(current_reasoning_details)
-                                    packed_sig_details_count = len(current_reasoning_details)
-                                    for _e in emitter.close_thinking(signature=sig):
+                        delta = choice.get("delta", {})
+                        if not isinstance(delta, dict):
+                            delta = {}
+
+                        if delta.get("reasoning_details"):
+                            self._append_stream_reasoning_details(
+                                current_reasoning_details, delta["reasoning_details"]
+                            )
+
+                        reasoning = delta.get("reasoning") or ""
+                        if reasoning:
+                            total_reasoning_chars += len(reasoning)
+                            if len(sample_reasoning_chunks) < 8:
+                                sample_reasoning_chunks.append(reasoning)
+                        content = delta.get("content") or ""
+
+                        if ttft is None and (reasoning or content):
+                            ttft = time.monotonic() - t0
+
+                        if reasoning:
+                            for _e in emitter.thinking_delta(reasoning):
+                                yield _e
+                        else:
+                            # summary/text из reasoning_details только если плоского reasoning нет
+                            # (openai дублирует контент в оба поля — избегаем двойного эмита)
+                            for rd in (delta.get("reasoning_details") or []):
+                                if not isinstance(rd, dict):
+                                    continue
+                                rd_type = rd.get("type")
+                                if rd_type == "reasoning.summary":
+                                    rd_chunk = rd.get("summary") or ""
+                                elif rd_type == "reasoning.text":
+                                    rd_chunk = rd.get("text") or ""
+                                else:
+                                    rd_chunk = ""
+                                if rd_chunk:
+                                    total_reasoning_chars += len(rd_chunk)
+                                    if len(sample_reasoning_chunks) < 8:
+                                        sample_reasoning_chunks.append(rd_chunk)
+                                    if ttft is None:
+                                        ttft = time.monotonic() - t0
+                                    for _e in emitter.thinking_delta(rd_chunk):
                                         yield _e
 
-                                result = self.provider_registry.process_text_content(content, "")
-                                clean_text = result.cleaned_text
+                        if content:
+                            if emitter.thinking_started:
+                                sig = self._pack_reasoning_signature(current_reasoning_details)
+                                packed_sig_details_count = len(current_reasoning_details)
+                                for _e in emitter.close_thinking(signature=sig):
+                                    yield _e
 
-                                if clean_text:
-                                    accumulated_text_chunks.append(clean_text)
-                                    for _e in emitter.text_delta(clean_text):
-                                        yield _e
+                            result = self.provider_registry.process_text_content(content, "")
+                            clean_text = result.cleaned_text
 
-                                for tc in result.extracted_tool_calls:
-                                    for _e in emitter.close_text():
-                                        yield _e
-                                    for _e in emitter.add_tool(tc.id, tc.id, tc.name):
-                                        yield _e
-                                    for _e in emitter.tool_delta(tc.id, json.dumps(tc.arguments)):
-                                        yield _e
-                                    for _e in emitter.close_tool(tc.id):
-                                        yield _e
-                                    if current_reasoning_details:
-                                        get_reasoning_cache().set(
-                                            tc.id, self._merge_reasoning_details(current_reasoning_details)
-                                        )
-                                        cached_tool_ids.append(tc.id)
+                            if clean_text:
+                                accumulated_text_chunks.append(clean_text)
+                                for _e in emitter.text_delta(clean_text):
+                                    yield _e
 
-                            tool_calls = delta.get("tool_calls", [])
-                            for tc in tool_calls:
-                                idx = tc.get("index", 0)
-                                if emitter.get_tool(idx) is None:
-                                    tool_id = tc.get("id") or f"tool_{idx}"
-                                    for _e in emitter.register_tool(idx, tool_id):
-                                        yield _e
+                            for tc in result.extracted_tool_calls:
+                                for _e in emitter.close_text():
+                                    yield _e
+                                for _e in emitter.add_tool(tc.id, tc.id, tc.name):
+                                    yield _e
+                                for _e in emitter.tool_delta(tc.id, json.dumps(tc.arguments)):
+                                    yield _e
+                                for _e in emitter.close_tool(tc.id):
+                                    yield _e
+                                if current_reasoning_details:
+                                    get_reasoning_cache().set(
+                                        tc.id, self._merge_reasoning_details(current_reasoning_details)
+                                    )
+                                    cached_tool_ids.append(tc.id)
 
-                                fn = tc.get("function", {})
-                                if fn.get("name"):
-                                    for _e in emitter.start_tool(idx, fn["name"]):
-                                        yield _e
+                        tool_calls = delta.get("tool_calls") or []
+                        for tc in tool_calls:
+                            idx = tc.get("index", 0)
+                            if emitter.get_tool(idx) is None:
+                                tool_id = tc.get("id") or f"tool_{idx}"
+                                for _e in emitter.register_tool(idx, tool_id):
+                                    yield _e
 
-                                tool_entry = emitter.get_tool(idx)
-                                if fn.get("arguments") and tool_entry and tool_entry["started"]:
-                                    for _e in emitter.tool_delta(idx, fn["arguments"]):
-                                        yield _e
+                            fn = tc.get("function", {})
+                            if fn.get("name"):
+                                for _e in emitter.start_tool(idx, fn["name"]):
+                                    yield _e
 
-                            finish = choice.get("finish_reason")
-                            if finish == "tool_calls":
-                                for key in emitter.tool_keys:
-                                    t = emitter.get_tool(key)
-                                    was_open = t is not None and not t["closed"]
-                                    for _e in emitter.close_tool(key):
-                                        yield _e
-                                    if was_open and t and current_reasoning_details:
-                                        get_reasoning_cache().set(
-                                            t["id"], self._merge_reasoning_details(current_reasoning_details)
-                                        )
-                                        cached_tool_ids.append(t["id"])
+                            tool_entry = emitter.get_tool(idx)
+                            if fn.get("arguments") and tool_entry and tool_entry["started"]:
+                                for _e in emitter.tool_delta(idx, fn["arguments"]):
+                                    yield _e
+
+                        finish = choice.get("finish_reason")
+                        if finish == "tool_calls":
+                            for key in emitter.tool_keys:
+                                t = emitter.get_tool(key)
+                                was_open = t is not None and not t["closed"]
+                                for _e in emitter.close_tool(key):
+                                    yield _e
+                                if was_open and t and current_reasoning_details:
+                                    get_reasoning_cache().set(
+                                        t["id"], self._merge_reasoning_details(current_reasoning_details)
+                                    )
+                                    cached_tool_ids.append(t["id"])
 
                     if (
                         not emitter.had_output
@@ -721,8 +777,21 @@ class OpenRouterProvider:
                             if emitter.had_content
                             else "[EMPTY STREAM] Upstream returned 0 content tokens."
                         )
+                        diag_parts = [
+                            f"finish={finish_reason or 'none'}",
+                            f"saw_done={saw_done}",
+                            f"reasoning_chars={total_reasoning_chars}",
+                            f"max_tokens={payload.get('max_tokens')}",
+                        ]
+                        if native_finish_reason:
+                            diag_parts.insert(1, f"native={native_finish_reason}")
+                        if usage:
+                            diag_parts.append(f"usage_out={usage.get('completion_tokens', 0)}")
+                        else:
+                            diag_parts.append("usage=none")
                         print(
                             f"{log_timestamp()} [{self.target_model}] {reason_label} "
+                            f"({', '.join(diag_parts)}). "
                             f"Retrying ({empty_stream_retries}/{max_empty_stream_retries}) after {backoff:.1f}s...",
                             file=sys.stderr,
                             flush=True,
@@ -731,6 +800,7 @@ class OpenRouterProvider:
                             prev_sig = self._pack_reasoning_signature(current_reasoning_details)
                             for _e in emitter.close_thinking(signature=prev_sig):
                                 yield _e
+                        emitter.had_content = False
                         current_reasoning_details.clear()
                         packed_sig_details_count = 0
                         total_reasoning_chars = 0
@@ -738,6 +808,7 @@ class OpenRouterProvider:
                         cached_tool_ids.clear()
                         accumulated_text_chunks.clear()
                         usage = None
+                        ttft = None
                         await asyncio.sleep(backoff)
                         continue
 
@@ -807,15 +878,46 @@ class OpenRouterProvider:
                     yield _e
 
         if not emitter.had_output and not emitter.has_tools and not had_error:
-            err_msg = (
-                f"Model '{self.target_model}' returned reasoning tokens only without visible text or tool calls."
-                if emitter.had_content
-                else (
+            diag_parts = [
+                f"finish={finish_reason or 'none'}",
+                f"saw_done={saw_done}",
+                f"reasoning_chars={total_reasoning_chars}",
+                f"max_tokens={payload.get('max_tokens')}",
+                f"usage={'present' if usage else 'none'}",
+            ]
+            if native_finish_reason:
+                diag_parts.insert(1, f"native={native_finish_reason}")
+            print(
+                f"{log_timestamp()} [{self.target_model}] [ABORT] No visible output after {total_attempts} attempt(s) "
+                f"({', '.join(diag_parts)}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            if emitter.had_content:
+                detail = ""
+                if finish_reason == "length":
+                    detail = f" (finish_reason=length, max_tokens={payload.get('max_tokens')})"
+                elif not saw_done:
+                    detail = (
+                        f" (stream truncated before [DONE], finish_reason={finish_reason or 'none'}"
+                        + (f", native={native_finish_reason}" if native_finish_reason else "")
+                        + ")"
+                    )
+                elif finish_reason:
+                    detail = (
+                        f" (finish_reason={finish_reason}"
+                        + (f", native={native_finish_reason}" if native_finish_reason else "")
+                        + ")"
+                    )
+                err_msg = (
+                    f"Model '{self.target_model}' returned reasoning tokens only without visible text or tool calls{detail}."
+                )
+            else:
+                err_msg = (
                     f"No content received from OpenRouter API for model "
                     f"'{self.target_model}'. The provider may be rate-limited "
                     f"or the model may not be available."
                 )
-            )
             yield sse(
                 "error",
                 {
@@ -825,6 +927,14 @@ class OpenRouterProvider:
                         "message": err_msg,
                     },
                 },
+            )
+        elif not saw_done and not had_error:
+            print(
+                f"{log_timestamp()} [{self.target_model}] [INCOMPLETE STREAM] Stream ended without [DONE] "
+                f"(finish={finish_reason or 'none'}, native={native_finish_reason or '—'}, "
+                f"usage={'present' if usage else 'none'}).",
+                file=sys.stderr,
+                flush=True,
             )
 
         # --- usage: OpenRouter отдаёт в OpenAI-форме ---
