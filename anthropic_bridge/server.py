@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, Request
@@ -6,6 +7,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .cache import get_reasoning_cache
+from .cache_debug import (
+    DEFAULT_CACHE_MISS_MAX_FILES,
+    DEFAULT_CACHE_MISS_THRESHOLD,
+    OpenRouterCacheMissTracker,
+)
 from .logging import (
     extract_client_reasoning_summary,
     is_debug_enabled,
@@ -63,6 +69,10 @@ class ProxyConfig:
     openrouter_api_key: str | None = None
     copilot_token: str | None = None
     subq_api_key: str | None = None
+    cache_miss_debug: bool = True
+    cache_miss_dir: Path | str | None = None
+    cache_miss_threshold: float = DEFAULT_CACHE_MISS_THRESHOLD
+    cache_miss_max_files: int = DEFAULT_CACHE_MISS_MAX_FILES
 
 
 class AnthropicBridge:
@@ -73,6 +83,15 @@ class AnthropicBridge:
         self._openai_clients: dict[str, OpenAIProvider] = {}
         self._copilot_clients: dict[str, CopilotProvider] = {}
         self._subq_clients: dict[str, SubQProvider] = {}
+        self._cache_miss_tracker: OpenRouterCacheMissTracker | None = (
+            OpenRouterCacheMissTracker(
+                base_dir=config.cache_miss_dir,
+                threshold=config.cache_miss_threshold,
+                max_files=config.cache_miss_max_files,
+            )
+            if config.cache_miss_debug
+            else None
+        )
         self._setup_routes()
         self._setup_cors()
         setup_access_logging()
@@ -375,7 +394,9 @@ class AnthropicBridge:
         if provider_type == "openrouter" and self.config.openrouter_api_key:
             if model not in self._openrouter_clients:
                 self._openrouter_clients[model] = OpenRouterProvider(
-                    model, self.config.openrouter_api_key
+                    model,
+                    self.config.openrouter_api_key,
+                    cache_miss_tracker=self._cache_miss_tracker,
                 )
             return self._openrouter_clients[model]
 
@@ -405,10 +426,19 @@ def create_app(
     openrouter_api_key: str | None = None,
     copilot_token: str | None = None,
     subq_api_key: str | None = None,
+    *,
+    cache_miss_debug: bool = True,
+    cache_miss_dir: Path | str | None = None,
+    cache_miss_threshold: float = DEFAULT_CACHE_MISS_THRESHOLD,
+    cache_miss_max_files: int = DEFAULT_CACHE_MISS_MAX_FILES,
 ) -> FastAPI:
     config = ProxyConfig(
         openrouter_api_key=openrouter_api_key,
         copilot_token=copilot_token,
         subq_api_key=subq_api_key,
+        cache_miss_debug=cache_miss_debug,
+        cache_miss_dir=cache_miss_dir,
+        cache_miss_threshold=cache_miss_threshold,
+        cache_miss_max_files=cache_miss_max_files,
     )
     return AnthropicBridge(config).app

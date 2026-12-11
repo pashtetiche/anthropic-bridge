@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from ...cache import get_reasoning_cache
+from ...cache_debug import OpenRouterCacheMissTracker
 from ...logging import is_debug_enabled, log_timestamp, update_last_request_log
 from ...transform import (
     convert_anthropic_messages_to_openai,
@@ -41,10 +42,16 @@ PRESET_PREFIX = "@preset/"
 
 
 class OpenRouterProvider:
-    def __init__(self, target_model: str, api_key: str):
+    def __init__(
+        self,
+        target_model: str,
+        api_key: str,
+        cache_miss_tracker: OpenRouterCacheMissTracker | None = None,
+    ):
         self.target_model = target_model.removeprefix("openrouter/")
         self.capability_model = self.target_model.removeprefix(PRESET_PREFIX)
         self.api_key = api_key
+        self._cache_miss_tracker = cache_miss_tracker
         self.provider_registry = ProviderRegistry(self.capability_model)
         self._is_gemini = (
             "gemini" in self.capability_model.lower()
@@ -463,6 +470,7 @@ class OpenRouterProvider:
         ttft: float | None = None
         actual_model = ""
         actual_provider = ""
+        sent_session_header: str | None = None
 
         max_transient_retries = 1  # 1 initial + 1 retry = max 2 attempts
         transient_retries = 0
@@ -501,6 +509,7 @@ class OpenRouterProvider:
                 }
                 if payload.get("session_id"):
                     req_headers["x-session-id"] = str(payload["session_id"])[:256]
+                sent_session_header = req_headers.get("x-session-id")
 
                 async with (
                     httpx.AsyncClient(timeout=timeout_config) as client,
@@ -1020,6 +1029,63 @@ class OpenRouterProvider:
             file=sys.stderr,
             flush=True,
         )
+
+        if (
+            self._cache_miss_tracker is not None
+            and not had_error
+            and usage is not None
+            and prompt_t > 0
+        ):
+            miss_event = await asyncio.to_thread(
+                self._cache_miss_tracker.record_and_check,
+                session_id=str(payload["session_id"]) if payload.get("session_id") else None,
+                target_model=self.target_model,
+                payload=payload,
+                actual_model=actual_model,
+                actual_provider=actual_provider,
+                prompt_tokens=prompt_t,
+                cached_tokens=cached_t,
+                cache_write_tokens=cache_write_t,
+                completion_tokens=completion_t,
+                reasoning_tokens=reasoning_t,
+                session_header=sent_session_header,
+            )
+            if miss_event is not None:
+                diff = miss_event.diff_summary
+                if diff.get("prefix_identical"):
+                    diff_note = "prefix_identical=True"
+                elif diff.get("prefix_identical_ignoring_cache_control"):
+                    diff_note = "prefix_identical_ignoring_cc=True (only cache_control changed)"
+                elif diff.get("prefix_extended_in_last_message"):
+                    div = diff.get("first_diff_text_divergence") or {}
+                    added_chars = (div.get("curr_len", 0) or 0) - (div.get("prev_len", 0) or 0)
+                    shared_msgs = diff.get("shared_prefix_messages_ignoring_cache_control", 0)
+                    total_msgs = diff.get("messages_count_curr", 0)
+                    diff_note = (
+                        f"prefix_extended_in_last_msg=True "
+                        f"(shared_msgs={shared_msgs}/{total_msgs}, appended +{added_chars} chars)"
+                    )
+                else:
+                    changed = ",".join(diff.get("changed_fields") or []) or "unknown"
+                    div = diff.get("first_diff_text_divergence")
+                    if isinstance(div, dict):
+                        diff_note = (
+                            f"changed=[{changed}] "
+                            f"(msg[{div['message_index']}] diverged at char "
+                            f"{div['common_prefix_chars']}/{div['prev_len']} = "
+                            f"{div['common_prefix_pct_of_prev']:.1f}%)"
+                        )
+                    else:
+                        diff_note = f"changed=[{changed}]"
+                print(
+                    f"{log_timestamp()} [{self.target_model}] "
+                    f"[CACHE MISS {miss_event.hit_rate:.1%} < {miss_event.threshold:.0%}] "
+                    f"Saved dump -> {miss_event.file_path} "
+                    f"({diff_note}, dt={miss_event.seconds_since_previous:.1f}s, "
+                    f"provider={miss_event.prev_provider}->{miss_event.curr_provider})",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         for _e in emitter.finish({
             # Anthropic считает input и кеш раздельно, OpenAI включает cached в prompt
