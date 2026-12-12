@@ -403,9 +403,8 @@ def convert_anthropic_messages_to_openai(
                 openai_messages.append({"role": "assistant", "content": content})
 
         elif role == "system":
-            sys_msg: dict[str, Any] = {"role": "system"}
+            sys_blocks: list[dict[str, Any]] = []
             if isinstance(content, list):
-                sys_blocks: list[dict[str, Any]] = []
                 for item in content:
                     if isinstance(item, dict):
                         s_block: dict[str, Any] = {
@@ -419,11 +418,51 @@ def convert_anthropic_messages_to_openai(
                         sys_blocks.append(s_block)
                     else:
                         sys_blocks.append({"type": "text", "text": str(item)})
-                sys_msg["content"] = sys_blocks
             else:
-                sys_msg["content"] = extract_text_content(content)
-            if "cache_control" in msg:
-                sys_msg["cache_control"] = msg["cache_control"]
-            openai_messages.append(sys_msg)
+                text_val = extract_text_content(content)
+                if text_val:
+                    sys_blocks.append({"type": "text", "text": text_val})
+
+            if (
+                "cache_control" in msg
+                and sys_blocks
+                and "cache_control" not in sys_blocks[-1]
+            ):
+                sys_blocks[-1]["cache_control"] = msg["cache_control"]
+
+            has_non_system_before = any(
+                m.get("role") != "system" for m in openai_messages
+            )
+            if not has_non_system_before:
+                sys_msg: dict[str, Any] = {"role": "system"}
+                if isinstance(content, list):
+                    sys_msg["content"] = sys_blocks
+                else:
+                    sys_msg["content"] = extract_text_content(content)
+                if "cache_control" in msg:
+                    sys_msg["cache_control"] = msg["cache_control"]
+                openai_messages.append(sys_msg)
+            elif sys_blocks:
+                # Mid-conversation `role="system"` messages (e.g. Claude Code's
+                # `# Environment`, `PostToolBatch`/`UserPromptSubmit` hook context,
+                # `tool_addition`) get hoisted into the leading system prompt by
+                # DeepSeek/Gemini/OpenRouter, shifting and invalidating 100% of
+                # the conversation KV cache and breaking chronological order.
+                # Demote them in-place to `role="user"`, merging into an immediately
+                # preceding `user` message to stay compatible with models that
+                # forbid consecutive `user` turns (e.g. DeepSeek reasoner).
+                if openai_messages and openai_messages[-1].get("role") == "user":
+                    prev_content = openai_messages[-1].get("content")
+                    if isinstance(prev_content, list):
+                        prev_content.extend(sys_blocks)
+                    elif isinstance(prev_content, str):
+                        openai_messages[-1]["content"] = [
+                            {"type": "text", "text": prev_content},
+                            *sys_blocks,
+                        ]
+                    else:
+                        openai_messages[-1]["content"] = sys_blocks
+                else:
+                    openai_messages.append({"role": "user", "content": sys_blocks})
 
     return openai_messages

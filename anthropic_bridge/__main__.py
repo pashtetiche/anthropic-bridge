@@ -97,6 +97,7 @@ def main() -> None:
     )
 
     print(f"Starting Anthropic Bridge on {args.host}:{args.port}")
+    print(f"  Telemetry hook: http://{args.host}:{args.port}/hooks/telemetry")
     if debug_log_path:
         print(f"  Debug log: {debug_log_path} (latest: {debug_log_path.parent / 'anthropic-bridge-debug-latest.log'})")
     if cache_miss_enabled:

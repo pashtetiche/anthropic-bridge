@@ -12,6 +12,7 @@ import httpx
 from ...cache import get_reasoning_cache
 from ...cache_debug import OpenRouterCacheMissTracker
 from ...logging import is_debug_enabled, log_timestamp, update_last_request_log
+from ...telemetry import SessionTelemetryTracker
 from ...transform import (
     convert_anthropic_messages_to_openai,
     convert_anthropic_tool_choice_to_openai,
@@ -47,11 +48,13 @@ class OpenRouterProvider:
         target_model: str,
         api_key: str,
         cache_miss_tracker: OpenRouterCacheMissTracker | None = None,
+        telemetry_tracker: SessionTelemetryTracker | None = None,
     ):
         self.target_model = target_model.removeprefix("openrouter/")
         self.capability_model = self.target_model.removeprefix(PRESET_PREFIX)
         self.api_key = api_key
         self._cache_miss_tracker = cache_miss_tracker
+        self._telemetry_tracker = telemetry_tracker
         self.provider_registry = ProviderRegistry(self.capability_model)
         self._is_gemini = (
             "gemini" in self.capability_model.lower()
@@ -1007,6 +1010,7 @@ class OpenRouterProvider:
                 flush=True,
             )
 
+        total_elapsed = time.monotonic() - t0
         log_parts = [
             tools_str,
             f"in {prompt_t}",
@@ -1015,7 +1019,7 @@ class OpenRouterProvider:
             f"reason {reasoning_t}",
             f"effort {effort_str}",
             f"ttft {ttft:.1f}s" if ttft is not None else "ttft —",
-            f"total {time.monotonic() - t0:.1f}s",
+            f"total {total_elapsed:.1f}s",
         ]
         if cost is not None:
             if not cost and upstream_cost:
@@ -1029,6 +1033,39 @@ class OpenRouterProvider:
             file=sys.stderr,
             flush=True,
         )
+
+        if (
+            self._telemetry_tracker is not None
+            and not had_error
+            and usage is not None
+            and prompt_t > 0
+        ):
+            emitted_tool_ids = [
+                str(t["id"])
+                for key in emitter.tool_keys
+                if (t := emitter.get_tool(key)) is not None and t.get("id")
+            ]
+            self._telemetry_tracker.record_turn(
+                session_id=str(payload["session_id"]) if payload.get("session_id") else None,
+                target_model=self.target_model,
+                payload=payload,
+                actual_model=actual_model,
+                actual_provider=actual_provider,
+                prompt_tokens=prompt_t,
+                cached_tokens=cached_t,
+                cache_write_tokens=cache_write_t,
+                completion_tokens=completion_t,
+                reasoning_tokens=reasoning_t,
+                cost=float(cost) if isinstance(cost, (int, float)) else None,
+                upstream_cost=(
+                    float(upstream_cost)
+                    if isinstance(upstream_cost, (int, float))
+                    else None
+                ),
+                elapsed_s=total_elapsed,
+                ttft_s=ttft,
+                tool_use_ids=emitted_tool_ids,
+            )
 
         if (
             self._cache_miss_tracker is not None

@@ -22,6 +22,7 @@ from .logging import (
 from .protocol import collect_anthropic_response, estimate_anthropic_input_tokens
 from .providers import CopilotProvider, OpenAIProvider, OpenRouterProvider, SubQProvider
 from .providers.openai.auth import auth_file_exists
+from .telemetry import SessionTelemetryTracker
 
 ProviderType = Literal["openrouter", "copilot", "openai", "subq"]
 
@@ -92,6 +93,9 @@ class AnthropicBridge:
             if config.cache_miss_debug
             else None
         )
+        self._telemetry_tracker = SessionTelemetryTracker(
+            cache_miss_threshold=config.cache_miss_threshold
+        )
         self._setup_routes()
         self._setup_cors()
         setup_access_logging()
@@ -124,11 +128,51 @@ class AnthropicBridge:
                     "endpoints": {
                         "messages": "/v1/messages",
                         "count_tokens": "/v1/messages/count_tokens",
+                        "telemetry_hook": "/hooks/telemetry",
+                        "telemetry_snapshot": "/v1/telemetry/{session_id}",
                         "health": "/health",
                     },
                 },
                 headers={"X-Service": "anthropic-bridge"},
             )
+
+        @self.app.post("/hooks/telemetry")
+        async def telemetry_hook(request: Request) -> JSONResponse:
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({})
+            if not isinstance(body, dict):
+                return JSONResponse({})
+
+            response_body = self._telemetry_tracker.build_hook_response(body)
+            if is_debug_enabled():
+                import sys
+
+                event_name = body.get("hook_event_name", "?")
+                sid = body.get("session_id", "?")
+                injected = (
+                    response_body.get("hookSpecificOutput", {}).get("additionalContext")
+                    if response_body
+                    else None
+                )
+                print(
+                    f"{log_timestamp()} >>> [HOOK /hooks/telemetry] event={event_name} "
+                    f"session={sid} -> {injected or '<empty>'}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return JSONResponse(response_body)
+
+        @self.app.get("/v1/telemetry/{session_id}")
+        async def telemetry_snapshot(session_id: str) -> JSONResponse:
+            snapshot = self._telemetry_tracker.get_session_snapshot(session_id)
+            if snapshot is None:
+                return JSONResponse(
+                    status_code=404,
+                    content={"error": "No telemetry recorded for session."},
+                )
+            return JSONResponse(snapshot)
 
         @self.app.post("/v1/messages/count_tokens")
         async def count_tokens(request: Request) -> JSONResponse:
@@ -397,6 +441,7 @@ class AnthropicBridge:
                     model,
                     self.config.openrouter_api_key,
                     cache_miss_tracker=self._cache_miss_tracker,
+                    telemetry_tracker=self._telemetry_tracker,
                 )
             return self._openrouter_clients[model]
 
@@ -410,7 +455,9 @@ class AnthropicBridge:
         if provider_type == "subq" and self.config.subq_api_key:
             if model not in self._subq_clients:
                 self._subq_clients[model] = SubQProvider(
-                    model, self.config.subq_api_key
+                    model,
+                    self.config.subq_api_key,
+                    telemetry_tracker=self._telemetry_tracker,
                 )
             return self._subq_clients[model]
 

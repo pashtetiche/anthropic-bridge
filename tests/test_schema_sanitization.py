@@ -290,17 +290,124 @@ def test_convert_anthropic_messages_preserves_cache_control_on_in_conversation_s
     ]
 
     converted = convert_anthropic_messages_to_openai(messages)
-    assert len(converted) == 2
-    assert converted[1] == {
-        "role": "system",
+    # In-conversation system right after user is demoted and merged into the user
+    # message so upstreams (DeepSeek, Gemini, OpenRouter) do not hoist it to the top
+    # system prompt and bust conversation KV cache.
+    assert len(converted) == 1
+    assert converted[0] == {
+        "role": "user",
         "content": [
+            {"type": "text", "text": "Hello"},
             {
                 "type": "text",
                 "text": "# Environment\nCWD: /tmp",
                 "cache_control": {"type": "ephemeral"},
-            }
+            },
         ],
     }
+
+
+def test_convert_anthropic_messages_demotes_post_tool_system_to_user_consistently():
+    from anthropic_bridge.cache_debug import compute_request_diff
+    from anthropic_bridge.transform import convert_anthropic_messages_to_openai
+
+    turn1 = convert_anthropic_messages_to_openai(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "Read a.txt"}]},
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "# Environment",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+        ],
+        system="Static top system.",
+    )
+    turn2 = convert_anthropic_messages_to_openai(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "Read a.txt"}]},
+            {"role": "system", "content": "# Environment"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_1", "name": "Read", "input": {"file_path": "a.txt"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "alpha"}],
+            },
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "PostToolBatch hook additional context: Session telemetry: turn 1",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+        ],
+        system="Static top system.",
+    )
+    turn3 = convert_anthropic_messages_to_openai(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "Read a.txt"}]},
+            {"role": "system", "content": "# Environment"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_1", "name": "Read", "input": {"file_path": "a.txt"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "alpha"}],
+            },
+            {
+                "role": "system",
+                "content": "PostToolBatch hook additional context: Session telemetry: turn 1",
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Done"}],
+            },
+            {"role": "user", "content": "Next question"},
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "UserPromptSubmit hook additional context: Session telemetry: turn 2",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            },
+        ],
+        system="Static top system.",
+    )
+
+    # Only index 0 has role="system" across all turns
+    for msgs in (turn1, turn2, turn3):
+        assert [i for i, m in enumerate(msgs) if m["role"] == "system"] == [0]
+        # No consecutive user messages
+        for a, b in zip(msgs, msgs[1:], strict=False):
+            assert not (a["role"] == "user" and b["role"] == "user")
+
+    # PostToolBatch stays chronologically right after tool result as role="user"
+    assert turn2[3]["role"] == "tool"
+    assert turn2[4]["role"] == "user"
+    assert "Session telemetry: turn 1" in turn2[4]["content"][0]["text"]
+
+    # Prefixes stay 100% byte-identical (ignoring cache_control) across turns
+    diff12 = compute_request_diff({"messages": turn1}, {"messages": turn2})
+    diff23 = compute_request_diff({"messages": turn2}, {"messages": turn3})
+    assert diff12["prefix_identical_ignoring_cache_control"] is True
+    assert diff23["prefix_identical_ignoring_cache_control"] is True
 
 
 def test_convert_anthropic_messages_strips_billing_header_from_system():
@@ -363,14 +470,18 @@ def test_in_conversation_system_preserves_non_text_blocks_when_cache_control_mov
     out1 = convert_anthropic_messages_to_openai(step1)
     out2 = convert_anthropic_messages_to_openai(step2)
 
-    assert isinstance(out1[1]["content"], list)
-    assert isinstance(out2[1]["content"], list)
-    assert len(out1[1]["content"]) == 2
-    assert len(out2[1]["content"]) == 2
-    assert out1[1]["content"][1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
-    assert "cache_control" not in out2[1]["content"][1]
-    assert "cache_control" not in out1[1]["content"][1]["text"]
-    assert [b["text"] for b in out1[1]["content"]] == [b["text"] for b in out2[1]["content"]]
+    assert len(out1) == 1
+    assert len(out2) == 1
+    assert out1[0]["role"] == "user"
+    assert out2[0]["role"] == "user"
+    assert isinstance(out1[0]["content"], list)
+    assert isinstance(out2[0]["content"], list)
+    assert len(out1[0]["content"]) == 3
+    assert len(out2[0]["content"]) == 3
+    assert out1[0]["content"][2]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in out2[0]["content"][2]
+    assert "cache_control" not in out1[0]["content"][2]["text"]
+    assert [b["text"] for b in out1[0]["content"]] == [b["text"] for b in out2[0]["content"]]
 
     # extract_text_content(list) also preserves non-text blocks without leaking cache_control
     flat = extract_text_content(step1[1]["content"])

@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from ...logging import is_debug_enabled, log_timestamp
+from ...telemetry import SessionTelemetryTracker
 from ...transform import (
     convert_anthropic_messages_to_openai,
     convert_anthropic_tool_choice_to_openai,
@@ -29,9 +30,15 @@ ENCRYPTED_REASONING_PREFIX = "rt1.0."
 
 
 class SubQProvider:
-    def __init__(self, target_model: str, api_key: str):
+    def __init__(
+        self,
+        target_model: str,
+        api_key: str,
+        telemetry_tracker: SessionTelemetryTracker | None = None,
+    ):
         self.target_model = target_model.removeprefix("subq/")
         self.api_key = api_key
+        self._telemetry_tracker = telemetry_tracker
 
     def _determine_reasoning_effort(self, payload: dict[str, Any]) -> str:
         """Map Anthropic thinking/effort settings to SubQ's {low, high, max}."""
@@ -581,6 +588,7 @@ class SubQProvider:
                 flush=True,
             )
 
+        total_elapsed = time.monotonic() - t0
         print(
             f"{log_timestamp()} [{self.target_model}] -> {actual_model or self.target_model} @ subq | "
             + " | ".join(
@@ -592,12 +600,44 @@ class SubQProvider:
                     f"reason {reasoning_t}",
                     f"effort {effort_str}",
                     f"ttft {ttft:.1f}s" if ttft is not None else "ttft —",
-                    f"total {time.monotonic() - t0:.1f}s",
+                    f"total {total_elapsed:.1f}s",
                 ]
             ),
             file=sys.stderr,
             flush=True,
         )
+
+        if (
+            self._telemetry_tracker is not None
+            and not had_error
+            and usage is not None
+            and prompt_t > 0
+        ):
+            raw_sid = (payload.get("metadata") or {}).get("session_id")
+            raw_cost = usage_summary.get("cost")
+            emitted_tool_ids = [
+                str(t["id"])
+                for key in emitter.tool_keys
+                if (t := emitter.get_tool(key)) is not None and t.get("id")
+            ]
+            self._telemetry_tracker.record_turn(
+                session_id=str(raw_sid) if raw_sid else None,
+                target_model=self.target_model,
+                payload=payload,
+                actual_model=actual_model or self.target_model,
+                actual_provider="SubQ",
+                prompt_tokens=prompt_t,
+                cached_tokens=cached_t,
+                cache_write_tokens=int(
+                    prompt_details.get("cache_write_tokens", 0) or 0
+                ),
+                completion_tokens=completion_t,
+                reasoning_tokens=reasoning_t,
+                cost=float(raw_cost) if isinstance(raw_cost, (int, float)) else None,
+                elapsed_s=total_elapsed,
+                ttft_s=ttft,
+                tool_use_ids=emitted_tool_ids,
+            )
 
         for _e in emitter.finish(
             {
