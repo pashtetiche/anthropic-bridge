@@ -508,3 +508,249 @@ def test_convert_anthropic_messages_sorts_tool_argument_keys():
     ]
     converted = convert_anthropic_messages_to_openai(messages)
     assert converted[0]["tool_calls"][0]["function"]["arguments"] == '{"a": 2, "z": 1}'
+
+
+def test_convert_anthropic_tools_exclude_deferred_and_keep_forced():
+    tools = [
+        {"name": "Agent", "description": "Spawn agent", "input_schema": {"type": "object", "properties": {}}},
+        {
+            "name": "DeferredToolPlaceholder",
+            "description": "never call",
+            "input_schema": {"type": "object", "properties": {}},
+            "defer_loading": True,
+        },
+        {
+            "name": "ExitPlanMode",
+            "description": "Exit plan mode",
+            "input_schema": {"type": "object", "properties": {"plan": {"type": "string"}}},
+            "defer_loading": True,
+        },
+        {"name": "ToolSearch", "description": "Search deferred tools", "input_schema": {"type": "object", "properties": {}}},
+    ]
+
+    # Legacy default keeps all tools
+    legacy = convert_anthropic_tools_to_openai(tools)
+    assert [t["function"]["name"] for t in legacy] == [
+        "Agent",
+        "DeferredToolPlaceholder",
+        "ExitPlanMode",
+        "ToolSearch",
+    ]
+
+    # exclude_deferred=True drops defer_loading tools
+    filtered = convert_anthropic_tools_to_openai(tools, exclude_deferred=True)
+    assert [t["function"]["name"] for t in filtered] == ["Agent", "ToolSearch"]
+
+    # keep_tool_names preserves a forced deferred tool
+    with_forced = convert_anthropic_tools_to_openai(
+        tools, exclude_deferred=True, keep_tool_names={"ExitPlanMode"}
+    )
+    assert [t["function"]["name"] for t in with_forced] == [
+        "Agent",
+        "ExitPlanMode",
+        "ToolSearch",
+    ]
+
+    # Safety: if every tool is deferred, do not return an empty list
+    all_deferred = [t for t in tools if t.get("defer_loading")]
+    assert len(convert_anthropic_tools_to_openai(all_deferred, exclude_deferred=True)) == 2
+
+
+def test_tool_search_inline_expansion_keeps_prefix_identical_across_turns():
+    import json
+
+    from anthropic_bridge.cache_debug import compute_request_diff
+    from anthropic_bridge.transform import convert_anthropic_messages_to_openai
+
+    core_tools = [
+        {"name": "Bash", "description": "Run shell", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+        {"name": "Read", "description": "Read file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}},
+        {"name": "ToolSearch", "description": "Load deferred tools", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+        {"name": "Write", "description": "Write file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}},
+    ]
+    placeholder = {
+        "name": "DeferredToolPlaceholder",
+        "description": "never call",
+        "input_schema": {"type": "object", "properties": {}},
+        "defer_loading": True,
+    }
+    exit_plan = {
+        "name": "ExitPlanMode",
+        "description": "Exit plan mode",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "format": "uri"},
+                "tags": {"type": "array"},
+            },
+        },
+        "defer_loading": True,
+    }
+    codegraph_query = {
+        "name": "mcp__codegraph__query",
+        "description": "Query code graph",
+        "input_schema": {
+            "type": "object",
+            "properties": {"symbol": {"type": "string"}},
+            "required": ["symbol"],
+        },
+        "defer_loading": True,
+    }
+
+    # Turn 1: core tools + DeferredToolPlaceholder
+    t1_raw_tools = [*core_tools[:3], placeholder, core_tools[3]]
+    t1_msgs = [{"role": "user", "content": "Help me inspect the codebase"}]
+    req1 = {
+        "tools": convert_anthropic_tools_to_openai(t1_raw_tools, exclude_deferred=True),
+        "messages": convert_anthropic_messages_to_openai(
+            t1_msgs,
+            system="Static system prompt",
+            tools=t1_raw_tools,
+            expand_tool_references=True,
+        ),
+    }
+
+    # Turn 2: Claude Code inserts ExitPlanMode alphabetically in the middle of tools[]
+    t2_raw_tools = [core_tools[0], exit_plan, core_tools[1], core_tools[2], placeholder, core_tools[3]]
+    t2_msgs = [
+        *t1_msgs,
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "ts_1", "name": "ToolSearch", "input": {"query": "select:ExitPlanMode"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "ts_1",
+                    "content": [{"type": "tool_reference", "tool_name": "ExitPlanMode"}],
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        },
+    ]
+    req2 = {
+        "tools": convert_anthropic_tools_to_openai(t2_raw_tools, exclude_deferred=True),
+        "messages": convert_anthropic_messages_to_openai(
+            t2_msgs,
+            system="Static system prompt",
+            tools=t2_raw_tools,
+            expand_tool_references=True,
+        ),
+    }
+
+    # Turn 3: Claude Code adds mcp__codegraph__query AND reorders deferred tools
+    t3_raw_tools = [
+        core_tools[0],
+        core_tools[1],
+        core_tools[2],
+        core_tools[3],
+        codegraph_query,
+        placeholder,
+        exit_plan,
+    ]
+    t3_msgs = [
+        *t2_msgs,
+        {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "ts_2", "name": "ToolSearch", "input": {"query": "select:mcp__codegraph__query"}}],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "ts_2",
+                    "content": [
+                        {"type": "text", "text": "Loaded 1 tool:"},
+                        {"type": "tool_reference", "tool_name": "mcp__codegraph__query"},
+                    ],
+                }
+            ],
+        },
+    ]
+    req3 = {
+        "tools": convert_anthropic_tools_to_openai(t3_raw_tools, exclude_deferred=True),
+        "messages": convert_anthropic_messages_to_openai(
+            t3_msgs,
+            system="Static system prompt",
+            tools=t3_raw_tools,
+            expand_tool_references=True,
+        ),
+    }
+
+    # Top-level tools[] stay 100% identical across all 3 turns
+    assert req1["tools"] == req2["tools"] == req3["tools"]
+    assert [t["function"]["name"] for t in req1["tools"]] == ["Bash", "Read", "ToolSearch", "Write"]
+
+    # ToolSearch tool_result expands into sanitized <functions> JSON inline
+    t2_tool_msg = req2["messages"][-1]
+    assert t2_tool_msg["role"] == "tool"
+    assert t2_tool_msg["cache_control"] == {"type": "ephemeral"}
+    assert t2_tool_msg["content"].startswith("<functions>\n")
+    assert t2_tool_msg["content"].endswith("\n</functions>")
+    expanded_exit = json.loads(t2_tool_msg["content"].splitlines()[1])
+    assert expanded_exit["name"] == "ExitPlanMode"
+    assert "format" not in expanded_exit["parameters"]["properties"]["url"]
+    assert expanded_exit["parameters"]["properties"]["tags"]["items"] == {}
+
+    # Mixed text + tool_reference preserves text and appends <functions>
+    t3_tool_msg = req3["messages"][-1]
+    assert t3_tool_msg["content"].startswith("Loaded 1 tool:\n<functions>\n")
+    assert "mcp__codegraph__query" in t3_tool_msg["content"]
+
+    # Cache-miss diff confirms ZERO prefix invalidation across Turn 1 -> 2 -> 3
+    diff12 = compute_request_diff(req1, req2)
+    diff23 = compute_request_diff(req2, req3)
+    assert diff12["tools_changed"] is False
+    assert diff12["prefix_identical_ignoring_cache_control"] is True
+    assert diff23["tools_changed"] is False
+    assert diff23["prefix_identical_ignoring_cache_control"] is True
+
+
+def test_tool_addition_in_mid_conversation_system_expands_inline():
+    from anthropic_bridge.transform import convert_anthropic_messages_to_openai
+
+    tools = [
+        {"name": "Bash", "description": "Run shell", "input_schema": {"type": "object", "properties": {}}},
+        {
+            "name": "mcp__db__query",
+            "description": "Query database",
+            "input_schema": {"type": "object", "properties": {"sql": {"type": "string"}}},
+            "defer_loading": True,
+        },
+    ]
+    messages = [
+        {"role": "user", "content": "Start"},
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "DB tool now available:"},
+                {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "mcp__db__query"}},
+                {
+                    "type": "tool_addition",
+                    "tool": {
+                        "type": "tool_definition",
+                        "definition": {
+                            "name": "inline_tool",
+                            "description": "Defined by value",
+                            "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}},
+                        },
+                    },
+                },
+            ],
+        },
+    ]
+
+    converted = convert_anthropic_messages_to_openai(
+        messages,
+        system="Static sys",
+        tools=tools,
+        expand_tool_references=True,
+    )
+    assert len(converted) == 2
+    assert converted[1]["role"] == "user"
+    texts = [b["text"] for b in converted[1]["content"]]
+    assert any("<functions>" in t and '"name": "mcp__db__query"' in t for t in texts)
+    assert any("<functions>" in t and '"name": "inline_tool"' in t for t in texts)

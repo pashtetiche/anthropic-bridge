@@ -150,16 +150,50 @@ class OpenRouterProvider:
             summary = str(reasoning)
         return f"{summary} (forced)" if is_forced else summary
 
+    def _supports_inline_deferred_tools(self) -> bool:
+        override = (
+            os.environ.get("ANTHROPIC_BRIDGE_INLINE_DEFERRED_TOOLS", "")
+            .strip()
+            .lower()
+        )
+        if override in ("0", "false", "no", "off"):
+            return False
+        if override in ("1", "true", "yes", "on"):
+            return True
+        # OpenAI Chat Completions restricts tool calls to functions declared in
+        # top-level `tools[]`, so omitting deferred tools causes ToolSearch loops.
+        # DeepSeek, Gemini 4+, Anthropic, Qwen, MiniMax, etc. natively invoke
+        # deferred tools expanded inline inside `<functions>` blocks.
+        return not self.provider_registry.is_openai
+
     async def handle(self, payload: dict[str, Any]) -> AsyncIterator[str]:
         try:
             self.provider_registry.reset()
 
-            messages = self._convert_messages(payload)
+            raw_tools = payload.get("tools")
+            inline_deferred = self._supports_inline_deferred_tools()
+            raw_tool_choice = payload.get("tool_choice")
+            forced_tool_names: set[str] | None = None
+            if (
+                isinstance(raw_tool_choice, dict)
+                and raw_tool_choice.get("type") == "tool"
+                and raw_tool_choice.get("name")
+            ):
+                forced_tool_names = {str(raw_tool_choice["name"])}
+
+            messages = self._convert_messages(
+                payload,
+                expand_tool_references=inline_deferred,
+            )
             # print(
             #     f"[probe] MID={'ponytail' in json.dumps(messages, ensure_ascii=False).lower()}",
             #     file=sys.stderr, flush=True,
             # )
-            tools = convert_anthropic_tools_to_openai(payload.get("tools"))
+            tools = convert_anthropic_tools_to_openai(
+                raw_tools,
+                exclude_deferred=inline_deferred,
+                keep_tool_names=forced_tool_names,
+            )
 
             openrouter_payload: dict[str, Any] = {
                 "model": self.target_model,
@@ -243,6 +277,25 @@ class OpenRouterProvider:
                     flush=True,
                 )
 
+                if inline_deferred and isinstance(raw_tools, list) and len(tools) < len(raw_tools):
+                    deferred_excluded = [
+                        str(t.get("name", ""))
+                        for t in raw_tools
+                        if isinstance(t, dict)
+                        and t.get("defer_loading")
+                        and (
+                            not forced_tool_names
+                            or str(t.get("name", "")) not in forced_tool_names
+                        )
+                    ]
+                    if deferred_excluded:
+                        print(
+                            f"{log_timestamp()} >>> [PROBE Bridge -> OpenRouter] Deferred tools excluded from top-level tools[] "
+                            f"(incoming={len(raw_tools)}, outgoing={len(tools)}): {deferred_excluded}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
             # _out = json.dumps(openrouter_payload, ensure_ascii=False).lower()
             # print(f"[probe] OUT={'ponytail' in _out}", file=sys.stderr, flush=True)
 
@@ -254,9 +307,17 @@ class OpenRouterProvider:
         async for event in self._stream_openrouter(openrouter_payload):
             yield event
 
-    def _convert_messages(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    def _convert_messages(
+        self,
+        payload: dict[str, Any],
+        *,
+        expand_tool_references: bool = False,
+    ) -> list[dict[str, Any]]:
         messages = convert_anthropic_messages_to_openai(
-            payload.get("messages", []), payload.get("system")
+            payload.get("messages", []),
+            payload.get("system"),
+            tools=payload.get("tools"),
+            expand_tool_references=expand_tool_references,
         )
 
         raw_sid = payload.get("session_id")

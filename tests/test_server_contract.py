@@ -701,3 +701,100 @@ async def test_api_hello_and_health_head_support() -> None:
         # HEAD on / and /health
         assert (await client.head("/")).status_code == 200
         assert (await client.head("/health")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_openrouter_inline_deferred_tools_policy_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anthropic_bridge.providers import OpenRouterProvider
+
+    sample_payload: dict[str, Any] = {
+        "system": "Static system",
+        "tools": [
+            {"name": "Bash", "description": "Run shell", "input_schema": {"type": "object", "properties": {}}},
+            {
+                "name": "DeferredToolPlaceholder",
+                "description": "never call",
+                "input_schema": {"type": "object", "properties": {}},
+                "defer_loading": True,
+            },
+            {
+                "name": "ExitPlanMode",
+                "description": "Exit plan mode",
+                "input_schema": {"type": "object", "properties": {}},
+                "defer_loading": True,
+            },
+            {"name": "ToolSearch", "description": "Search tools", "input_schema": {"type": "object", "properties": {}}},
+        ],
+        "messages": [
+            {"role": "user", "content": "Load ExitPlanMode"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "ts_1", "name": "ToolSearch", "input": {"query": "select:ExitPlanMode"}}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "ts_1",
+                        "content": [{"type": "tool_reference", "tool_name": "ExitPlanMode"}],
+                    }
+                ],
+            },
+        ],
+    }
+
+    async def capture_for(model: str, payload: dict[str, Any]) -> dict[str, Any]:
+        provider = OpenRouterProvider(model, api_key="sk-test")
+        captured: list[dict[str, Any]] = []
+
+        async def fake_stream(or_payload: dict[str, Any]) -> AsyncIterator[str]:
+            captured.append(or_payload)
+            yield "data: [DONE]\n\n"
+
+        monkeypatch.setattr(provider, "_stream_openrouter", fake_stream)
+        _ = [e async for e in provider.handle(payload)]
+        assert len(captured) == 1
+        return captured[0]
+
+    # DeepSeek & Gemini 4+: exclude deferred tools from tools[] and expand tool_reference inline
+    for model in ("openrouter/@preset/deepseek-v4-flash", "openrouter/google/gemini-4-neon"):
+        out = await capture_for(model, sample_payload)
+        assert [t["function"]["name"] for t in out["tools"]] == ["Bash", "ToolSearch"]
+        assert "<functions>" in out["messages"][-1]["content"]
+        assert '"name": "ExitPlanMode"' in out["messages"][-1]["content"]
+
+    # OpenAI Chat Completions: keep deferred tools in tools[] (cannot call undeclared tools)
+    out_openai = await capture_for("openrouter/openai/gpt-4.1-mini", sample_payload)
+    assert [t["function"]["name"] for t in out_openai["tools"]] == [
+        "Bash",
+        "DeferredToolPlaceholder",
+        "ExitPlanMode",
+        "ToolSearch",
+    ]
+    assert "<functions>" not in out_openai["messages"][-1]["content"]
+
+    # Forced tool_choice on a deferred tool keeps that tool in tools[]
+    forced_payload = {
+        **sample_payload,
+        "tool_choice": {"type": "tool", "name": "ExitPlanMode"},
+    }
+    out_forced = await capture_for("openrouter/@preset/deepseek-v4-flash", forced_payload)
+    assert [t["function"]["name"] for t in out_forced["tools"]] == [
+        "Bash",
+        "ExitPlanMode",
+        "ToolSearch",
+    ]
+
+    # Env override = 0 disables inline mode on DeepSeek
+    monkeypatch.setenv("ANTHROPIC_BRIDGE_INLINE_DEFERRED_TOOLS", "0")
+    out_disabled = await capture_for("openrouter/@preset/deepseek-v4-flash", sample_payload)
+    assert len(out_disabled["tools"]) == 4
+
+    # Env override = 1 forces inline mode even on OpenAI
+    monkeypatch.setenv("ANTHROPIC_BRIDGE_INLINE_DEFERRED_TOOLS", "1")
+    out_enabled = await capture_for("openrouter/openai/gpt-4.1-mini", sample_payload)
+    assert [t["function"]["name"] for t in out_enabled["tools"]] == ["Bash", "ToolSearch"]
+    assert "<functions>" in out_enabled["messages"][-1]["content"]

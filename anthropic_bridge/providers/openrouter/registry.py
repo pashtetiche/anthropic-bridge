@@ -23,6 +23,10 @@ class ProviderRegistry:
             "gpt-5" in lower or lower.startswith(("o1", "o3", "o4"))
         )
 
+    @property
+    def is_openai(self) -> bool:
+        return self._is_openai
+
     def process_text_content(self, text: str, accumulated: str) -> ProviderResult:
         if self._grok:
             return self._grok.process_text_content(text, accumulated)

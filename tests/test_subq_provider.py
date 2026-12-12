@@ -378,3 +378,86 @@ async def test_subq_non_stream_end_to_end_via_server(
         {"type": "thinking", "thinking": "Thinking..."},
         {"type": "text", "text": "Hello from SubQ!"},
     ]
+
+
+def test_subq_inline_deferred_tools_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = SubQProvider("subq/subq-savant-1.4", "subq-key")
+
+    payload: dict[str, Any] = {
+        "system": "Static system",
+        "tools": [
+            {
+                "name": "Bash",
+                "description": "Run shell",
+                "input_schema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "DeferredToolPlaceholder",
+                "description": "never call",
+                "input_schema": {"type": "object", "properties": {}},
+                "defer_loading": True,
+            },
+            {
+                "name": "CronList",
+                "description": "List cron jobs",
+                "input_schema": {"type": "object", "properties": {}},
+                "defer_loading": True,
+            },
+            {
+                "name": "ToolSearch",
+                "description": "Search deferred tools",
+                "input_schema": {"type": "object", "properties": {}},
+            },
+        ],
+        "messages": [
+            {"role": "user", "content": "Load CronList"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "ts_1",
+                        "name": "ToolSearch",
+                        "input": {"query": "select:CronList"},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "ts_1",
+                        "content": [
+                            {"type": "tool_reference", "tool_name": "CronList"}
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+
+    # Default on SubQ keeps deferred tools in top-level tools[] because
+    # subq-savant-1.4 cannot reliably invoke undeclared inline tools
+    legacy_req = provider._build_request_payload(payload)
+    assert len(legacy_req["tools"]) == 4
+    assert "<functions>" not in legacy_req["messages"][-1]["content"]
+
+    # Env override = 1 opts into inline deferred tool resolution
+    monkeypatch.setenv("ANTHROPIC_BRIDGE_INLINE_DEFERRED_TOOLS", "1")
+    req = provider._build_request_payload(payload)
+    assert [t["function"]["name"] for t in req["tools"]] == ["Bash", "ToolSearch"]
+    assert "<functions>" in req["messages"][-1]["content"]
+    assert '"name": "CronList"' in req["messages"][-1]["content"]
+
+    # Forced tool_choice keeps the deferred tool in tools[] even when inline mode is on
+    forced_req = provider._build_request_payload(
+        {**payload, "tool_choice": {"type": "tool", "name": "CronList"}}
+    )
+    assert [t["function"]["name"] for t in forced_req["tools"]] == [
+        "Bash",
+        "CronList",
+        "ToolSearch",
+    ]

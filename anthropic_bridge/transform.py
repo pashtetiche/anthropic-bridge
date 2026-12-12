@@ -124,21 +124,132 @@ def sanitize_anthropic_request(req: dict[str, Any]) -> list[str]:
     return dropped
 
 
+def _build_openai_tool_function(tool: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": tool["name"],
+        "description": tool.get("description", ""),
+        "parameters": remove_uri_format(tool.get("input_schema", {})),
+    }
+
+
+def build_tool_schema_index(
+    tools: list[dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    if not tools:
+        return {}
+
+    index: dict[str, dict[str, Any]] = {}
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("name"):
+            index[str(tool["name"])] = _build_openai_tool_function(tool)
+    return index
+
+
+def _format_inline_functions(fn_defs: list[dict[str, Any]]) -> str:
+    lines = [
+        json.dumps(fn, sort_keys=True, ensure_ascii=False)
+        for fn in fn_defs
+    ]
+    return "<functions>\n" + "\n".join(lines) + "\n</functions>"
+
+
+def _expand_tool_result_content(
+    result_content: Any,
+    tool_index: dict[str, dict[str, Any]],
+) -> str:
+    if isinstance(result_content, str):
+        return result_content
+
+    if isinstance(result_content, list) and tool_index:
+        has_tool_ref = any(
+            isinstance(item, dict) and item.get("type") == "tool_reference"
+            for item in result_content
+        )
+        if has_tool_ref:
+            resolved_fns: list[dict[str, Any]] = []
+            other_parts: list[str] = []
+            for item in result_content:
+                if isinstance(item, dict) and item.get("type") == "tool_reference":
+                    ref_name = item.get("tool_name") or item.get("name")
+                    if isinstance(ref_name, str) and ref_name in tool_index:
+                        resolved_fns.append(tool_index[ref_name])
+                    else:
+                        cleaned = {
+                            k: v for k, v in item.items() if k != "cache_control"
+                        }
+                        other_parts.append(
+                            json.dumps(cleaned, sort_keys=True, ensure_ascii=False)
+                        )
+                elif isinstance(item, dict) and item.get("type") == "text" and "text" in item:
+                    text_val = str(item["text"])
+                    if text_val:
+                        other_parts.append(text_val)
+                else:
+                    other_parts.append(
+                        json.dumps(item, sort_keys=True, ensure_ascii=False)
+                    )
+            if resolved_fns:
+                parts = [*other_parts, _format_inline_functions(resolved_fns)]
+                return "\n".join(parts)
+
+    return json.dumps(result_content, sort_keys=True)
+
+
+def _expand_tool_addition_block(
+    item: dict[str, Any],
+    tool_index: dict[str, dict[str, Any]],
+) -> str | None:
+    block_type = item.get("type")
+    if block_type == "tool_reference":
+        ref_name = item.get("tool_name") or item.get("name")
+        if isinstance(ref_name, str) and ref_name in tool_index:
+            return _format_inline_functions([tool_index[ref_name]])
+        return None
+
+    if block_type != "tool_addition":
+        return None
+
+    tool_spec = item.get("tool")
+    if not isinstance(tool_spec, dict):
+        return None
+
+    spec_type = tool_spec.get("type")
+    if spec_type == "tool_reference":
+        ref_name = tool_spec.get("tool_name") or tool_spec.get("name")
+        if isinstance(ref_name, str) and ref_name in tool_index:
+            return _format_inline_functions([tool_index[ref_name]])
+    elif spec_type == "tool_definition":
+        definition = tool_spec.get("definition")
+        if isinstance(definition, dict) and definition.get("name"):
+            return _format_inline_functions([_build_openai_tool_function(definition)])
+
+    return None
+
+
 def convert_anthropic_tools_to_openai(
     tools: list[dict[str, Any]] | None,
+    *,
+    exclude_deferred: bool = False,
+    keep_tool_names: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not tools:
         return []
 
+    should_filter_deferred = exclude_deferred and any(
+        isinstance(t, dict) and not t.get("defer_loading") for t in tools
+    )
+
     result: list[dict[str, Any]] = []
     for tool in tools:
+        if (
+            should_filter_deferred
+            and tool.get("defer_loading")
+            and (not keep_tool_names or tool.get("name") not in keep_tool_names)
+        ):
+            continue
         entry: dict[str, Any] = {
             "type": "function",
-            "function": {
-                "name": tool["name"],
-                "description": tool.get("description", ""),
-                "parameters": remove_uri_format(tool.get("input_schema", {})),
-            },
+            "function": _build_openai_tool_function(tool),
         }
         if "cache_control" in tool:
             entry["cache_control"] = tool["cache_control"]
@@ -195,9 +306,14 @@ def normalize_system_message(
 
 
 def convert_anthropic_messages_to_openai(
-    messages: list[dict[str, Any]], system: str | list[dict[str, Any]] | None = None
+    messages: list[dict[str, Any]],
+    system: str | list[dict[str, Any]] | None = None,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    expand_tool_references: bool = False,
 ) -> list[dict[str, Any]]:
     openai_messages: list[dict[str, Any]] = []
+    tool_index = build_tool_schema_index(tools) if expand_tool_references else {}
 
     if isinstance(system, list):
         filtered_system = [
@@ -270,9 +386,17 @@ def convert_anthropic_messages_to_openai(
                                 )
                                 content_parts.clear()
                             seen_tool_ids.add(tool_id)
-                            result_content = block.get("content", "")
-                            if not isinstance(result_content, str):
-                                result_content = json.dumps(result_content, sort_keys=True)
+                            raw_result_content = block.get("content", "")
+                            if expand_tool_references:
+                                result_content = _expand_tool_result_content(
+                                    raw_result_content, tool_index
+                                )
+                            elif isinstance(raw_result_content, str):
+                                result_content = raw_result_content
+                            else:
+                                result_content = json.dumps(
+                                    raw_result_content, sort_keys=True
+                                )
                             tool_msg: dict[str, Any] = {
                                 "role": "tool",
                                 "content": result_content,
@@ -407,9 +531,16 @@ def convert_anthropic_messages_to_openai(
             if isinstance(content, list):
                 for item in content:
                     if isinstance(item, dict):
+                        expanded_text = (
+                            _expand_tool_addition_block(item, tool_index)
+                            if expand_tool_references
+                            else None
+                        )
                         s_block: dict[str, Any] = {
                             "type": "text",
-                            "text": item.get("text", "")
+                            "text": expanded_text
+                            if expanded_text is not None
+                            else item.get("text", "")
                             if item.get("type") == "text"
                             else extract_text_content(item),
                         }

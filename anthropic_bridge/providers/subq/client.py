@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import json
+import os
 import sys
 import time
 from collections.abc import AsyncIterator
@@ -122,9 +124,39 @@ class SubQProvider:
             for tool in tools
         ]
 
+    @staticmethod
+    def _supports_inline_deferred_tools() -> bool:
+        override = (
+            os.environ.get("ANTHROPIC_BRIDGE_INLINE_DEFERRED_TOOLS", "")
+            .strip()
+            .lower()
+        )
+        if override in ("0", "false", "no", "off"):
+            return False
+        if override in ("1", "true", "yes", "on"):
+            return True
+        # Live verification on subq-savant-1.4 with Claude Code's core toolset
+        # showed it cannot invoke deferred tools omitted from top-level `tools[]`
+        # (it repeatedly emits `Bash` instead of the loaded deferred tool).
+        return False
+
     def _build_request_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        inline_deferred = self._supports_inline_deferred_tools()
+        raw_tools_in = payload.get("tools")
+        raw_tool_choice = payload.get("tool_choice")
+        forced_tool_names: set[str] | None = None
+        if (
+            isinstance(raw_tool_choice, dict)
+            and raw_tool_choice.get("type") == "tool"
+            and raw_tool_choice.get("name")
+        ):
+            forced_tool_names = {str(raw_tool_choice["name"])}
+
         raw_messages = convert_anthropic_messages_to_openai(
-            payload.get("messages", []), payload.get("system")
+            payload.get("messages", []),
+            payload.get("system"),
+            tools=raw_tools_in,
+            expand_tool_references=inline_deferred,
         )
         messages = self._sanitize_messages(raw_messages)
 
@@ -154,7 +186,11 @@ class SubQProvider:
             if valid_stops:
                 subq_payload["stop"] = valid_stops
 
-        raw_tools = convert_anthropic_tools_to_openai(payload.get("tools"))
+        raw_tools = convert_anthropic_tools_to_openai(
+            raw_tools_in,
+            exclude_deferred=inline_deferred,
+            keep_tool_names=forced_tool_names,
+        )
         if raw_tools:
             subq_payload["tools"] = self._sanitize_tools(raw_tools)
             tool_choice = convert_anthropic_tool_choice_to_openai(
@@ -573,7 +609,12 @@ class SubQProvider:
 
         effort_str = str(payload.get("reasoning_effort") or "—")
         tools_list = payload.get("tools")
-        tools_str = f"tools {len(tools_list)}" if tools_list else "tools —"
+        if tools_list:
+            tools_json = json.dumps(tools_list, ensure_ascii=False)
+            tools_fp = hashlib.sha256(tools_json.encode()).hexdigest()[:5]
+            tools_str = f"tools {len(tools_list)} [{tools_fp}]"
+        else:
+            tools_str = "tools —"
         hit_rate = f"{cached_t / prompt_t:.0%}" if prompt_t else "—"
 
         if is_debug_enabled():
