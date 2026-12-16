@@ -124,6 +124,8 @@ def classify_context_stream(
     """
     messages = payload.get("messages") or []
     leading_sys = _extract_leading_system(messages)
+    if not leading_sys and payload.get("system"):
+        leading_sys = [{"role": "system", "content": payload["system"]}]
     non_sys = _extract_non_system_messages(messages)
     tools = payload.get("tools") or []
 

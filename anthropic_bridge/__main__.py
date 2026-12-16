@@ -77,6 +77,10 @@ def main() -> None:
     api_key = os.environ.get("OPENROUTER_API_KEY", "")
     copilot_token = os.environ.get("GITHUB_COPILOT_TOKEN", "")
     subq_api_key = os.environ.get("SUBQ_API_KEY", "")
+    anthropic_api_key = (
+        os.environ.get("ANTHROPIC_API_KEY_CUSTOM_30d", "")
+        or os.environ.get("ANTHROPIC_DIRECT_API_KEY", "")
+    )
 
     cache_miss_enabled = not args.no_cache_miss_debug
     cache_miss_threshold = _parse_threshold_pct(args.cache_miss_threshold)
@@ -90,6 +94,7 @@ def main() -> None:
         openrouter_api_key=api_key or None,
         copilot_token=copilot_token or None,
         subq_api_key=subq_api_key or None,
+        anthropic_api_key=anthropic_api_key or None,
         cache_miss_debug=cache_miss_enabled,
         cache_miss_dir=cache_miss_dir,
         cache_miss_threshold=cache_miss_threshold,
@@ -120,6 +125,13 @@ def main() -> None:
         print("  SubQ: subq/* (and subq-*) models")
     else:
         print("  SubQ: disabled (set SUBQ_API_KEY)")
+    if anthropic_api_key:
+        print("  Anthropic Direct: anthropic/* models")
+    else:
+        print(
+            "  Anthropic Direct: disabled "
+            "(set ANTHROPIC_API_KEY_CUSTOM_30d or ANTHROPIC_DIRECT_API_KEY)"
+        )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info", log_config=log_config)
 
 

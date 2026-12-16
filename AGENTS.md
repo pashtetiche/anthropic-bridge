@@ -42,6 +42,7 @@ ANTHROPIC_BRIDGE_LIVE_TESTS=1 OPENROUTER_API_KEY=your_key pytest tests/test_inte
 - `openrouter/client.py` - OpenRouter chat-completions streaming adapter
 - `openai/client.py` - OpenAI Responses API adapter via Codex auth
 - `copilot/client.py` - GitHub Copilot adapter for Responses API and chat-completions style models
+- `anthropic/client.py` - Direct Anthropic Messages API passthrough adapter (`anthropic/*` strict prefix only, forwarding `anthropic-beta` / `anthropic-version`, SSE passthrough, and telemetry)
 - `openrouter/registry.py` - Selects provider-specific request/response tweaks based on model ID
 - Provider implementations (Grok, Gemini, OpenAI, etc.) handle model-specific quirks like XML tool call parsing or reasoning options
 
@@ -79,6 +80,7 @@ Agents can reproduce and verify Claude Code client behavior, caching, subagents,
    - Use a temporary workspace (e.g., `/tmp/cc_sandbox`) with a dummy `CLAUDE.md` marker and test file; remove all `/tmp` artifacts when done.
    - If running your own mock or test bridge instance, bind an unused port (e.g., `18085`), manage its lifecycle in a `try/finally` block, and verify with `ps` that no stray process remains. Do not kill or spam the user's running bridge unless asked.
    - If live upstream calls are needed and `OPENROUTER_API_KEY` is not in the shell environment (do not read secret files like `~/.envrc.private`), either test protocol/transform behavior with a local mock responder or ask the user to start/restart their debug bridge and read `/tmp/anthropic-bridge-debug-latest.log`.
+   - **Native Anthropic Reference (`anthropic/*` Ground-Truth Baseline)**: The user keeps `ANTHROPIC_API_KEY=""` for normal Claude Code -> bridge routing, and may have an optional, temporary (~30-day) direct Anthropic API key exported as `ANTHROPIC_API_KEY_CUSTOM_30d` (fallback alias `ANTHROPIC_DIRECT_API_KEY`). When set in the bridge process environment, explicit `anthropic/<claude-model>` requests (e.g. `anthropic/claude-sonnet-4-6`) pass straight through `AnthropicProvider` to `api.anthropic.com` with full `[PROBE ...]` logs and `/hooks/telemetry` tracking. Because `anthropic/*` is strict-prefix-only and excluded from the unprefixed fallback chain, normal unprefixed models will not accidentally spend this quota. Do not inspect `.envrc.private` directly and do not require `ANTHROPIC_API_KEY_CUSTOM_30d` in CI/unit tests.
 
 2. **Drive `claude` headlessly (`-p`)**:
    - Basic tool-loop + multi-turn resume:

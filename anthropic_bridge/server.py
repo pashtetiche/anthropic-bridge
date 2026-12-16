@@ -20,11 +20,17 @@ from .logging import (
     setup_access_logging,
 )
 from .protocol import collect_anthropic_response, estimate_anthropic_input_tokens
-from .providers import CopilotProvider, OpenAIProvider, OpenRouterProvider, SubQProvider
+from .providers import (
+    AnthropicProvider,
+    CopilotProvider,
+    OpenAIProvider,
+    OpenRouterProvider,
+    SubQProvider,
+)
 from .providers.openai.auth import auth_file_exists
 from .telemetry import SessionTelemetryTracker
 
-ProviderType = Literal["openrouter", "copilot", "openai", "subq"]
+ProviderType = Literal["openrouter", "copilot", "openai", "subq", "anthropic"]
 
 
 def _extract_session_id(request: Request, body: dict[str, Any]) -> str | None:
@@ -70,6 +76,7 @@ class ProxyConfig:
     openrouter_api_key: str | None = None
     copilot_token: str | None = None
     subq_api_key: str | None = None
+    anthropic_api_key: str | None = None
     cache_miss_debug: bool = True
     cache_miss_dir: Path | str | None = None
     cache_miss_threshold: float = DEFAULT_CACHE_MISS_THRESHOLD
@@ -84,6 +91,7 @@ class AnthropicBridge:
         self._openai_clients: dict[str, OpenAIProvider] = {}
         self._copilot_clients: dict[str, CopilotProvider] = {}
         self._subq_clients: dict[str, SubQProvider] = {}
+        self._anthropic_clients: dict[str, AnthropicProvider] = {}
         self._cache_miss_tracker: OpenRouterCacheMissTracker | None = (
             OpenRouterCacheMissTracker(
                 base_dir=config.cache_miss_dir,
@@ -340,8 +348,14 @@ class AnthropicBridge:
                 session_id=session_id,
             )
 
+            stream = (
+                provider.handle(body, request_headers=request.headers)
+                if isinstance(provider, AnthropicProvider)
+                else provider.handle(body)
+            )
+
             if body.get("stream") is not True:
-                message, error = await collect_anthropic_response(provider.handle(body))
+                message, error = await collect_anthropic_response(stream)
                 if error:
                     err_obj = error.get("error", {})
                     err_type = (
@@ -373,14 +387,21 @@ class AnthropicBridge:
                 return JSONResponse(message)
 
             return StreamingResponse(
-                provider.handle(body),
+                stream,
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
             )
 
     def _get_provider(
         self, model: str
-    ) -> CopilotProvider | OpenAIProvider | OpenRouterProvider | SubQProvider | None:
+    ) -> (
+        AnthropicProvider
+        | CopilotProvider
+        | OpenAIProvider
+        | OpenRouterProvider
+        | SubQProvider
+        | None
+    ):
         requested_provider = self._get_requested_provider(model)
 
         if requested_provider:
@@ -408,6 +429,11 @@ class AnthropicBridge:
             "copilot": "GitHub Copilot token not configured. Set GITHUB_COPILOT_TOKEN to use copilot/* models.",
             "openrouter": "OpenRouter API key not configured. Set OPENROUTER_API_KEY to use openrouter/* models.",
             "subq": "SubQ API key not configured. Set SUBQ_API_KEY to use subq/* models.",
+            "anthropic": (
+                "Anthropic direct API key not configured. "
+                "Set ANTHROPIC_API_KEY_CUSTOM_30d (or ANTHROPIC_DIRECT_API_KEY) "
+                "to use anthropic/* models."
+            ),
         }
         return messages[requested_provider]
 
@@ -420,6 +446,8 @@ class AnthropicBridge:
             return "openrouter"
         if model.startswith("subq/") or model.startswith("subq-"):
             return "subq"
+        if model.startswith("anthropic/"):
+            return "anthropic"
         return None
 
     def _model_for_provider(self, model: str, provider_type: ProviderType) -> str:
@@ -430,11 +458,20 @@ class AnthropicBridge:
             return f"copilot/{model_name}"
         if provider_type == "subq":
             return f"subq/{model_name}"
+        if provider_type == "anthropic":
+            return f"anthropic/{model_name}"
         return f"openai/{model_name}"
 
     def _make_provider(
         self, model: str, provider_type: ProviderType
-    ) -> CopilotProvider | OpenAIProvider | OpenRouterProvider | SubQProvider | None:
+    ) -> (
+        AnthropicProvider
+        | CopilotProvider
+        | OpenAIProvider
+        | OpenRouterProvider
+        | SubQProvider
+        | None
+    ):
         if provider_type == "openrouter" and self.config.openrouter_api_key:
             if model not in self._openrouter_clients:
                 self._openrouter_clients[model] = OpenRouterProvider(
@@ -461,6 +498,15 @@ class AnthropicBridge:
                 )
             return self._subq_clients[model]
 
+        if provider_type == "anthropic" and self.config.anthropic_api_key:
+            if model not in self._anthropic_clients:
+                self._anthropic_clients[model] = AnthropicProvider(
+                    model,
+                    self.config.anthropic_api_key,
+                    telemetry_tracker=self._telemetry_tracker,
+                )
+            return self._anthropic_clients[model]
+
         if provider_type == "openai" and auth_file_exists():
             if model not in self._openai_clients:
                 self._openai_clients[model] = OpenAIProvider(model)
@@ -473,6 +519,7 @@ def create_app(
     openrouter_api_key: str | None = None,
     copilot_token: str | None = None,
     subq_api_key: str | None = None,
+    anthropic_api_key: str | None = None,
     *,
     cache_miss_debug: bool = True,
     cache_miss_dir: Path | str | None = None,
@@ -483,6 +530,7 @@ def create_app(
         openrouter_api_key=openrouter_api_key,
         copilot_token=copilot_token,
         subq_api_key=subq_api_key,
+        anthropic_api_key=anthropic_api_key,
         cache_miss_debug=cache_miss_debug,
         cache_miss_dir=cache_miss_dir,
         cache_miss_threshold=cache_miss_threshold,
