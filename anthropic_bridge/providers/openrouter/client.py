@@ -810,6 +810,11 @@ class OpenRouterProvider:
                         for tc in tool_calls:
                             idx = tc.get("index", 0)
                             if emitter.get_tool(idx) is None:
+                                if emitter.thinking_started:
+                                    sig = self._pack_reasoning_signature(current_reasoning_details)
+                                    packed_sig_details_count = len(current_reasoning_details)
+                                    for _e in emitter.close_thinking(signature=sig):
+                                        yield _e
                                 tool_id = tc.get("id") or f"tool_{idx}"
                                 for _e in emitter.register_tool(idx, tool_id):
                                     yield _e

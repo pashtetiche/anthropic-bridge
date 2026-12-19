@@ -1,3 +1,6 @@
+import hashlib
+import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -31,44 +34,95 @@ from .providers.openai.auth import auth_file_exists
 from .telemetry import SessionTelemetryTracker
 
 ProviderType = Literal["openrouter", "copilot", "openai", "subq", "anthropic"]
+SESSION_HASH_INCLUDE_SYSTEM = False
 
 
-def _extract_session_id(request: Request, body: dict[str, Any]) -> str | None:
-    for header in (
-        "x-claude-code-session-id",
-        "x-session-id",
-        "session-id",
-        "x-claude-session-id",
-        "claude-session-id",
-        "claude-code-session-id",
-        "anthropic-session-id",
+def _strip_cache_control(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_cache_control(v)
+            for k, v in obj.items()
+            if k != "cache_control"
+        }
+    if isinstance(obj, list):
+        return [_strip_cache_control(item) for item in obj]
+    return obj
+
+
+def _derive_session_id_hash(body: dict[str, Any]) -> str | None:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+
+    first_user_msg = next(
+        (
+            msg
+            for msg in messages
+            if isinstance(msg, dict) and msg.get("role") == "user"
+        ),
+        None,
+    )
+    if first_user_msg is None:
+        return None
+
+    cleaned_user = _strip_cache_control(first_user_msg)
+    if SESSION_HASH_INCLUDE_SYSTEM:
+        hash_target: Any = {
+            "system": _strip_cache_control(body.get("system")),
+            "first_user": cleaned_user,
+        }
+    else:
+        hash_target = cleaned_user
+
+    serialized = json.dumps(hash_target, sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:32]
+    return f"h-{digest}"
+
+
+def _extract_session_id_with_source(
+    request: Request, body: dict[str, Any]
+) -> tuple[str | None, str | None]:
+    for header, source in (
+        ("x-claude-code-session-id", "claude-code"),
+        ("x-session-id", "header"),
+        ("session-id", "header"),
+        ("x-claude-session-id", "claude-code"),
+        ("claude-session-id", "claude-code"),
+        ("claude-code-session-id", "claude-code"),
+        ("anthropic-session-id", "header"),
     ):
         if val := request.headers.get(header):
-            return str(val).strip()[:256]
+            return str(val).strip()[:256], source
 
     if body_sid := body.get("session_id"):
-        return str(body_sid).strip()[:256]
+        return str(body_sid).strip()[:256], "header"
 
     if metadata := body.get("metadata"):
         if isinstance(metadata, dict):
             for key in ("session_id", "session", "conversation_id"):
                 if val := metadata.get(key):
-                    return str(val).strip()[:256]
+                    return str(val).strip()[:256], "header"
 
             if user_id := metadata.get("user_id"):
                 if isinstance(user_id, str):
                     if user_id.startswith("{") and "session_id" in user_id:
                         try:
-                            import json
-
                             parsed = json.loads(user_id)
                             if isinstance(parsed, dict) and (sid := parsed.get("session_id")):
-                                return str(sid).strip()[:256]
+                                return str(sid).strip()[:256], "claude-code"
                         except Exception:
                             pass
-                    return user_id.strip()[:256]
+                    return user_id.strip()[:256], "header"
 
-    return None
+    if hashed_sid := _derive_session_id_hash(body):
+        return hashed_sid, "hash"
+
+    return None, None
+
+
+def _extract_session_id(request: Request, body: dict[str, Any]) -> str | None:
+    session_id, _ = _extract_session_id_with_source(request, body)
+    return session_id
 
 
 @dataclass
@@ -205,13 +259,17 @@ class AnthropicBridge:
         @self.app.post("/v1/messages", response_model=None)
         async def messages(request: Request) -> StreamingResponse | JSONResponse:
             body = await request.json()
-            session_id = _extract_session_id(request, body)
-            if session_id and "session_id" not in body:
-                body["session_id"] = session_id
+            session_id, session_source = _extract_session_id_with_source(request, body)
+            if session_id:
+                if "session_id" not in body:
+                    body["session_id"] = session_id
+                print(
+                    f"{log_timestamp()} [session] source={session_source} id={session_id}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             if is_debug_enabled():
-                import sys
-
                 thinking_blocks = []
                 for m_idx, msg in enumerate(body.get("messages", [])):
                     content = msg.get("content")

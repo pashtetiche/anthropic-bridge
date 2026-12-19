@@ -354,6 +354,7 @@ def convert_anthropic_messages_to_openai(
         if role == "user":
             if isinstance(content, list):
                 content_parts: list[dict[str, Any]] = []
+                deferred_tool_images: list[dict[str, Any]] = []
                 seen_tool_ids: set[str] = set()
 
                 for block in content:
@@ -387,7 +388,54 @@ def convert_anthropic_messages_to_openai(
                                 content_parts.clear()
                             seen_tool_ids.add(tool_id)
                             raw_result_content = block.get("content", "")
-                            if expand_tool_references:
+                            if isinstance(raw_result_content, list) and any(
+                                isinstance(item, dict) and item.get("type") == "image"
+                                for item in raw_result_content
+                            ):
+                                text_parts_tr: list[str] = []
+                                for item in raw_result_content:
+                                    if isinstance(item, dict) and item.get("type") == "image":
+                                        source = item.get("source")
+                                        if (
+                                            isinstance(source, dict)
+                                            and source.get("media_type")
+                                            and source.get("data")
+                                        ):
+                                            deferred_tool_images.append(
+                                                {
+                                                    "type": "image_url",
+                                                    "image_url": {
+                                                        "url": f"data:{source['media_type']};base64,{source['data']}"
+                                                    },
+                                                }
+                                            )
+                                            text_parts_tr.append("[image]")
+                                        else:
+                                            text_parts_tr.append(
+                                                json.dumps(item, sort_keys=True, ensure_ascii=False)
+                                            )
+                                    elif (
+                                        isinstance(item, dict)
+                                        and item.get("type") == "text"
+                                        and "text" in item
+                                    ):
+                                        text_val = str(item["text"])
+                                        if text_val:
+                                            text_parts_tr.append(text_val)
+                                    elif (
+                                        expand_tool_references
+                                        and isinstance(item, dict)
+                                        and item.get("type") == "tool_reference"
+                                    ):
+                                        text_parts_tr.append(
+                                            _expand_tool_result_content([item], tool_index)
+                                        )
+                                    else:
+                                        text_parts_tr.append(
+                                            json.dumps(item, sort_keys=True, ensure_ascii=False)
+                                        )
+                                result_content = "\n".join(text_parts_tr)
+                            elif expand_tool_references:
                                 result_content = _expand_tool_result_content(
                                     raw_result_content, tool_index
                                 )
@@ -406,6 +454,8 @@ def convert_anthropic_messages_to_openai(
                                 tool_msg["cache_control"] = block["cache_control"]
                             openai_messages.append(tool_msg)
 
+                if deferred_tool_images:
+                    content_parts.extend(deferred_tool_images)
                 if content_parts:
                     openai_messages.append({"role": "user", "content": content_parts})
             else:

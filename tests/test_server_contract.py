@@ -7,8 +7,11 @@ from httpx import ASGITransport, AsyncClient
 
 import anthropic_bridge.server as server_module
 from anthropic_bridge.protocol import estimate_anthropic_input_tokens, iter_sse_events
+from anthropic_bridge.providers.openrouter import client as openrouter_client_module
+from anthropic_bridge.providers.openrouter.client import OpenRouterProvider
 from anthropic_bridge.providers.responses_api import build_responses_input
 from anthropic_bridge.server import AnthropicBridge, ProxyConfig
+from anthropic_bridge.transform import convert_anthropic_messages_to_openai
 
 from .conftest import CALCULATOR_TOOL
 
@@ -798,3 +801,253 @@ async def test_openrouter_inline_deferred_tools_policy_and_overrides(
     out_enabled = await capture_for("openrouter/openai/gpt-4.1-mini", sample_payload)
     assert [t["function"]["name"] for t in out_enabled["tools"]] == ["Bash", "ToolSearch"]
     assert "<functions>" in out_enabled["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_server_derives_deterministic_hash_session_id_and_logs_source(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured_payloads: list[dict[str, Any]] = []
+
+    class CapturingProvider:
+        async def handle(self, payload: dict[str, Any]) -> AsyncIterator[str]:
+            captured_payloads.append(payload)
+            for event, data in [
+                message_start_event(),
+                ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": DEFAULT_USAGE}),
+                ("message_stop", {"type": "message_stop"}),
+            ]:
+                yield f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    bridge = AnthropicBridge(ProxyConfig(openrouter_api_key="test-key"))
+    monkeypatch.setattr(bridge, "_get_provider", lambda _model: CapturingProvider())
+
+    async with AsyncClient(
+        transport=ASGITransport(app=bridge.app),
+        base_url="http://testserver",
+    ) as client:
+        # Turn 1: no Claude Code headers or metadata
+        r1 = await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "system": "System A",
+                "messages": [{"role": "user", "content": "скажи ok"}],
+            },
+        )
+        assert r1.status_code == 200
+        # Turn 2: same first user message, added turns + different system (ignored by default)
+        r2 = await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "system": "System B",
+                "messages": [
+                    {"role": "user", "content": "скажи ok"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "ещё раз"},
+                ],
+            },
+        )
+        assert r2.status_code == 200
+        # Turn 3: different first user message -> different hash
+        r3 = await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "другой запрос"}],
+            },
+        )
+        assert r3.status_code == 200
+        # Turn 4: Claude Code header takes precedence and logs source=claude-code
+        r4 = await client.post(
+            "/v1/messages",
+            headers={"x-claude-code-session-id": "cc-sess-123"},
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "скажи ok"}],
+            },
+        )
+        assert r4.status_code == 200
+        # Turn 5: generic x-session-id header logs source=header
+        r5 = await client.post(
+            "/v1/messages",
+            headers={"x-session-id": "gen-sess-456"},
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "скажи ok"}],
+            },
+        )
+        assert r5.status_code == 200
+
+    sid1, sid2, sid3, sid4, sid5 = (p["session_id"] for p in captured_payloads)
+    assert sid1.startswith("h-") and len(sid1) == 34
+    assert sid1 == sid2
+    assert sid3 != sid1 and sid3.startswith("h-")
+    assert sid4 == "cc-sess-123"
+    assert sid5 == "gen-sess-456"
+
+    err = capsys.readouterr().err
+    assert f"[session] source=hash id={sid1}" in err
+    assert f"[session] source=hash id={sid3}" in err
+    assert "[session] source=claude-code id=cc-sess-123" in err
+    assert "[session] source=header id=gen-sess-456" in err
+
+    # SESSION_HASH_INCLUDE_SYSTEM = True makes hash depend on system
+    monkeypatch.setattr(server_module, "SESSION_HASH_INCLUDE_SYSTEM", True)
+    async with AsyncClient(
+        transport=ASGITransport(app=bridge.app),
+        base_url="http://testserver",
+    ) as client:
+        await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "system": "System A",
+                "messages": [{"role": "user", "content": "скажи ok"}],
+            },
+        )
+        await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "system": "System B",
+                "messages": [{"role": "user", "content": "скажи ok"}],
+            },
+        )
+    assert captured_payloads[5]["session_id"] != captured_payloads[6]["session_id"]
+
+
+def test_convert_anthropic_tool_result_images_kept_after_tool_batch() -> None:
+    messages = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "call_1", "name": "screenshot", "input": {}},
+                {"type": "tool_use", "id": "call_2", "name": "read_file", "input": {"path": "a.txt"}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "Captured:"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "iVBORw0KGgo=",
+                            },
+                        },
+                    ],
+                },
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call_2",
+                    "content": "hello",
+                },
+            ],
+        },
+    ]
+
+    converted = convert_anthropic_messages_to_openai(messages)
+    assert [m["role"] for m in converted] == ["assistant", "tool", "tool", "user"]
+    assert converted[1]["content"] == "Captured:\n[image]"
+    assert converted[2]["content"] == "hello"
+    assert converted[3]["content"] == [
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_openrouter_stream_closes_thinking_before_tool_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sse_lines = [
+        'data: {"model":"deepseek/deepseek-v4","choices":[{"index":0,"delta":{"reasoning":"plan step"}}]}',
+        'data: {"model":"deepseek/deepseek-v4","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc_1","function":{"name":"run","arguments":"{\\"x\\":1}"}}]},"finish_reason":"tool_calls"}]}',
+        'data: {"model":"deepseek/deepseek-v4","usage":{"prompt_tokens":10,"completion_tokens":5}}',
+        "data: [DONE]",
+    ]
+
+    class FakeStreamResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        async def __aenter__(self) -> "FakeStreamResponse":
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def aiter_text(self) -> AsyncIterator[str]:
+            for line in sse_lines:
+                yield line + "\n"
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        def stream(self, *_args: Any, **_kwargs: Any) -> FakeStreamResponse:
+            return FakeStreamResponse()
+
+    monkeypatch.setattr(openrouter_client_module.httpx, "AsyncClient", FakeAsyncClient)
+
+    provider = OpenRouterProvider("openrouter/@preset/deepseek-v4-flash", api_key="sk-test")
+    raw_chunks = [
+        chunk
+        async for chunk in provider.handle(
+            {
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        )
+    ]
+
+    async def _iter() -> AsyncIterator[str]:
+        for c in raw_chunks:
+            yield c
+
+    events = [ev async for ev in iter_sse_events(_iter())]
+    event_seq = [
+        (name, data.get("index"), (data.get("delta") or {}).get("type") or (data.get("content_block") or {}).get("type"))
+        for name, data in events
+        if name.startswith("content_block_") or name in ("message_start", "message_delta", "message_stop")
+    ]
+    assert event_seq == [
+        ("message_start", None, None),
+        ("content_block_start", 0, "thinking"),
+        ("content_block_delta", 0, "thinking_delta"),
+        ("content_block_delta", 0, "signature_delta"),
+        ("content_block_stop", 0, None),
+        ("content_block_start", 1, "tool_use"),
+        ("content_block_delta", 1, "input_json_delta"),
+        ("content_block_stop", 1, None),
+        ("message_delta", None, None),
+        ("message_stop", None, None),
+    ]
