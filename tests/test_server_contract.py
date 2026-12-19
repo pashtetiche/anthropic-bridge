@@ -929,6 +929,72 @@ async def test_server_derives_deterministic_hash_session_id_and_logs_source(
     assert captured_payloads[5]["session_id"] != captured_payloads[6]["session_id"]
 
 
+@pytest.mark.asyncio
+async def test_server_hash_session_id_distinguishes_leading_user_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_ids: list[str] = []
+
+    class CapturingProvider:
+        async def handle(self, payload: dict[str, Any]) -> AsyncIterator[str]:
+            captured_ids.append(payload["session_id"])
+            for event, data in [
+                message_start_event(),
+                ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": DEFAULT_USAGE}),
+                ("message_stop", {"type": "message_stop"}),
+            ]:
+                yield f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    bridge = AnthropicBridge(ProxyConfig(openrouter_api_key="test-key"))
+    monkeypatch.setattr(bridge, "_get_provider", lambda _model: CapturingProvider())
+
+    digest_msg = {"role": "user", "content": "[harness-digest]\nNo saved harness entries yet."}
+    async with AsyncClient(
+        transport=ASGITransport(app=bridge.app),
+        base_url="http://testserver",
+    ) as client:
+        # Session A turn 1
+        await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "messages": [digest_msg, {"role": "user", "content": "Посчитай 17*23"}],
+            },
+        )
+        # Session A turn 2 (same leading user pair + assistant + follow-up)
+        await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/deepseek-v4-flash",
+                "max_tokens": 64,
+                "messages": [
+                    digest_msg,
+                    {"role": "user", "content": "Посчитай 17*23"},
+                    {"role": "assistant", "content": "391"},
+                    {"role": "user", "content": "ещё раз"},
+                ],
+            },
+        )
+        # Session B turn 1 (same [harness-digest], different actual prompt)
+        await client.post(
+            "/v1/messages",
+            json={
+                "model": "openrouter/@preset/gemini-helium",
+                "max_tokens": 64,
+                "messages": [digest_msg, {"role": "user", "content": "итак, посчитай чтото"}],
+            },
+        )
+
+    assert len(captured_ids) == 3
+    assert captured_ids[0].startswith("h-")
+    assert captured_ids[0] == captured_ids[1]
+    assert captured_ids[2] != captured_ids[0]
+
+
 def test_convert_anthropic_tool_result_images_kept_after_tool_batch() -> None:
     messages = [
         {

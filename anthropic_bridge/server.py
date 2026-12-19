@@ -54,25 +54,30 @@ def _derive_session_id_hash(body: dict[str, Any]) -> str | None:
     if not isinstance(messages, list):
         return None
 
-    first_user_msg = next(
-        (
-            msg
-            for msg in messages
-            if isinstance(msg, dict) and msg.get("role") == "user"
-        ),
-        None,
-    )
-    if first_user_msg is None:
+    leading_users: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if not leading_users and role in ("system", "developer"):
+            continue
+        if role == "user":
+            leading_users.append(msg)
+        else:
+            break
+
+    if not leading_users:
         return None
 
-    cleaned_user = _strip_cache_control(first_user_msg)
+    cleaned_users = [_strip_cache_control(msg) for msg in leading_users]
+    user_key: Any = cleaned_users[0] if len(cleaned_users) == 1 else cleaned_users
     if SESSION_HASH_INCLUDE_SYSTEM:
         hash_target: Any = {
             "system": _strip_cache_control(body.get("system")),
-            "first_user": cleaned_user,
+            "first_user": user_key,
         }
     else:
-        hash_target = cleaned_user
+        hash_target = user_key
 
     serialized = json.dumps(hash_target, sort_keys=True, ensure_ascii=False)
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:32]
